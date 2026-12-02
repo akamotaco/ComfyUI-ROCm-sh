@@ -41,15 +41,17 @@ Optional model-family boosters layered on top of Layer 1 for cross-op fusions th
 
 ## Benchmarks (1024×1024, AMD Radeon 8060S / Strix Halo `gfx1151`, Windows ROCm)
 
-Measured against stock ComfyUI (`v0.46.4`, PyTorch `2.13.0+rocm10.1.0`, `--use-ck-attention`, `COMFYUI_ENABLE_MIOPEN=1`):
+End-to-end generation time (**Sampling + VAE Decode**, warm GPU, Euler sampler) vs stock ComfyUI (`v0.46.4`, PyTorch `2.13.0+rocm10.1.0`, `--use-ck-attention`, `COMFYUI_ENABLE_MIOPEN=1`):
 
-| Model / Workload (`1024×1024`) | Baseline | Universal Layer Only | Full Optimized (Eager) | + HIP Graph | PSNR vs Baseline |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Anima DiT** B=1 (Turbo) | 767.92 ms | 738.71 ms *(1.04x)* | **692.25 ms** *(1.11x, -75.7 ms)* | **683.19 ms** *(1.12x, -84.7 ms)* | 57.06 dB |
-| **Anima DiT** B=2 (CFG) | 1541.24 ms | 1448.07 ms *(1.06x)* | **1335.27 ms** *(1.15x, -206.0 ms)* | **1334.94 ms** *(1.15x)* | 57.22 dB |
-| **Wan 2.1 VAE** (Anima / Qwen) | 587.71 ms | **399.59 ms** *(1.47x, -188.1 ms)* | **399.59 ms** *(1.47x)* | — | 60.33 dB |
-| **ILXL / SDXL UNet** B=2 | 493.51 ms | — | **466.58 ms** *(1.06x)* | **462.10 ms** *(1.07x)* | 74.40 dB |
-| **SDXL BF16 VAE** | 786.18 ms | — | **682.88 ms** *(1.15x)* | — | 60.93 dB |
+| Workload (`1024×1024`) | Steps | Baseline Total (`it/s`) | Universal Only (`it/s`) | Full Optimized (`it/s`) | Speedup | PSNR |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Anima Base** (CFG, + Wan 2.1 VAE) | 20 | 31.43 s *(0.65 it/s)* | 29.42 s *(0.69 it/s)* | **27.34 s** *(0.74 it/s)* | **1.15x** *(-4.09 s)* | 57.2 dB |
+| **Anima Turbo** (no-CFG, + Wan 2.1 VAE) | 8 | 6.77 s *(1.29 it/s)* | 6.34 s *(1.34 it/s)* | **5.97 s** *(1.43 it/s)* | **1.13x** *(-0.80 s)* | 57.1 dB |
+| **ILXL / SDXL** (CFG, + SDXL BF16 VAE) | 20 | 10.73 s *(2.01 it/s)* | 10.21 s *(2.10 it/s)* | **10.18 s** *(2.11 it/s)* | **1.05x** *(-0.55 s)* | 74.4 dB |
+
+Standalone `1024×1024` BF16 VAE decode included in the totals above:
+- **Wan 2.1 VAE** (Anima / Qwen-Image): `0.59 s → 0.38 s` (**1.55x**, PSNR `60.3 dB`)
+- **SDXL BF16 VAE**: `0.77 s → 0.68 s` (**1.13x**, PSNR `60.9 dB`)
 
 ---
 
