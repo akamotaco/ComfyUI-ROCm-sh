@@ -39,20 +39,17 @@ Optional model-family boosters layered on top of Layer 1 for cross-op fusions th
 
 ---
 
-## Benchmarks (AMD Radeon 8060S / Strix Halo `gfx1151`, Windows ROCm)
+## Benchmarks (1024×1024, AMD Radeon 8060S / Strix Halo `gfx1151`, Windows ROCm)
 
 Measured against stock ComfyUI (`v0.46.4`, PyTorch `2.13.0+rocm10.1.0`, `--use-ck-attention`, `COMFYUI_ENABLE_MIOPEN=1`):
 
-| Model / Workload | Baseline | Universal Layer Only | Full Optimized (Eager) | + HIP Graph | PSNR vs Baseline |
+| Model / Workload (`1024×1024`) | Baseline | Universal Layer Only | Full Optimized (Eager) | + HIP Graph | PSNR vs Baseline |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Anima DiT** `1024×1024` B=1 (Turbo) | 767.92 ms | 738.71 ms *(1.04x)* | **692.25 ms** *(1.11x, -75.7 ms)* | **683.19 ms** *(1.12x, -84.7 ms)* | 57.06 dB |
-| **Anima DiT** `1024×1024` B=2 (CFG) | 1541.24 ms | 1448.07 ms *(1.06x)* | **1335.27 ms** *(1.15x, -206.0 ms)* | 1334.94 ms *(1.15x)* | 57.22 dB |
-| **Anima DiT** `1024×1536` B=2 (CFG) | 2519.31 ms | 2349.78 ms *(1.07x)* | **2162.91 ms** *(1.16x, -356.4 ms)* | 2172.28 ms *(1.16x)* | 57.70 dB |
-| **Wan 2.1 VAE** `1024×1024` (Anima/Qwen) | 587.71 ms | **399.59 ms** *(1.47x, -188.1 ms)* | **399.59 ms** *(1.47x)* | — | 60.33 dB |
-| **Wan 2.1 VAE** `1024×1536` (Anima/Qwen) | 888.69 ms | **606.07 ms** *(1.47x, -282.6 ms)* | **606.07 ms** *(1.47x)* | — | 60.30 dB |
-| **ILXL / SDXL UNet** `1024×1024` B=2 | 493.51 ms | — | **466.58 ms** *(1.06x)* | **462.10 ms** *(1.07x)* | 74.40 dB |
-| **SDXL BF16 VAE** `1024×1024` | 786.18 ms | — | **682.88 ms** *(1.15x)* | — | 60.93 dB |
-| **SDXL BF16 VAE** `1024×1536` (`MIOPEN=1`) | *(hangs without guard)* | — | **1113.41 ms** *(safe)* | — | — |
+| **Anima DiT** B=1 (Turbo) | 767.92 ms | 738.71 ms *(1.04x)* | **692.25 ms** *(1.11x, -75.7 ms)* | **683.19 ms** *(1.12x, -84.7 ms)* | 57.06 dB |
+| **Anima DiT** B=2 (CFG) | 1541.24 ms | 1448.07 ms *(1.06x)* | **1335.27 ms** *(1.15x, -206.0 ms)* | **1334.94 ms** *(1.15x)* | 57.22 dB |
+| **Wan 2.1 VAE** (Anima / Qwen) | 587.71 ms | **399.59 ms** *(1.47x, -188.1 ms)* | **399.59 ms** *(1.47x)* | — | 60.33 dB |
+| **ILXL / SDXL UNet** B=2 | 493.51 ms | — | **466.58 ms** *(1.06x)* | **462.10 ms** *(1.07x)* | 74.40 dB |
+| **SDXL BF16 VAE** | 786.18 ms | — | **682.88 ms** *(1.15x)* | — | 60.93 dB |
 
 ---
 
