@@ -2,24 +2,24 @@
 
 Native AMD ROCm / HIP runtime optimizer for ComfyUI, tuned for **AMD Strix Halo (`gfx1151` / Radeon 8060S)** and RDNA3 / RDNA3.5 / RDNA4 (wave32) GPUs.
 
-Compiles 20 vectorized FP16 & BF16 wave32 HIP kernels at startup via bundled `hiprtc` (from `rocm-sdk-core` — **no external `hipcc` or Triton required**), making it work out-of-the-box on **Windows ROCm** as well as Linux ROCm.
+Compiles 18 vectorized FP16 & BF16 wave32 HIP kernels at startup via bundled `hiprtc` (from `rocm-sdk-core` — **no external `hipcc` or Triton required**), making it work out-of-the-box on **Windows ROCm** as well as Linux ROCm — including full compatibility with ComfyUI's **`comfy-aimdo` / DynamicVRAM (`ModelPatcherDynamic`)**.
 
 ---
 
 ## Architecture
 
 ### Layer 1 — Universal Model-Agnostic Optimizations (All ComfyUI Models Automatically)
-Applies automatically to **SDXL/ILXL, Anima, Qwen-Image, Flux/Flux2, Wan, SD3, LTX, Hunyuan**, and future ComfyUI models without per-model code:
+Applies automatically to **SDXL/ILXL, Anima, Qwen-Image / Qwen-Image 2.1, Moss-Image, Flux/Flux2, Wan 2.1/2.2, SD3, LTX, Hunyuan**, and future ComfyUI models without per-model code:
 
 1. **Universal Comfy Kitchen INT8 Attention Accelerator** (`--use-ck-attention`)
    - Input-coalesced `u16x8` HIP `BLHD → BHLD` transpose eliminates 4096-byte power-of-2 L2/DRAM set conflicts on gfx1151 (**7.91x** faster than PyTorch `.transpose(1,2).contiguous()` on `H=16, D=128`; **4.57x** on `H=24, D=128`).
-   - Direct single-call `sage_int8_sdpa` fast path for `AttentionTensorContainer` inputs (avoids 2-step `prequantize + attend` overhead).
-2. **Universal `comfy.ops` HIP Kernels (FP16 & BF16)**
-   - Vectorized wave32 HIP implementations of `LayerNorm`, `RMSNorm`, `GroupNorm`, and exact-`erff` `GEGLU` (**2–3x** faster than PyTorch ROCm defaults on gfx1151).
+   - Direct single-call `sage_int8_sdpa` fast path for `AttentionTensorContainer` inputs (avoids 2-step `prequantize + attend` overhead), plus fast `sage_int8_quantize` wrapping for masked attention.
+2. **Universal `comfy.ops` HIP Kernels (FP16 & BF16, `aimdo`-aware)**
+   - Vectorized wave32 HIP implementations of `LayerNorm` (`D ≤ 2048, M ≥ 1024`), head-dim `RMSNorm` (`D ∈ {64, 128}`, **3.0–6.5x** faster), `GroupNorm`, and exact-`erff` `GEGLU`, supporting both standard CUDA tensors and `comfy-aimdo` DynamicVRAM (`forward_comfy_cast_weights` / `CastBiasWeightContext`).
 3. **Universal 2D & 3D VAE Accelerator + Smart Per-Op MIOpen Safety Guard**
-   - **`CausalConv3d(T=1)` → 2D `F.conv2d` fast path**: automatically accelerates image decoding on 3D VAEs (Anima, Qwen-Image, Wan, Hunyuan, LTX) by **1.4–1.58x** with MIOpen enabled.
-   - **Smart per-op MIOpen workspace guard**: keeps MIOpen fast on safe 2D convolutions (`im2col < 3.2 GB`) while automatically disabling MIOpen only for oversized BF16 2D layers (preventing >4 GB `GemmFwdRest` GPU hangs on `1024×1536` BF16 SDXL VAE) and `T > 1` BF16 3D convolutions.
-   - **Fused VAE Norm + SiLU**: fused `GroupNorm + SiLU` for 2D `ResnetBlock` VAEs (SDXL/SD3/Flux) and fused channel-first `RMS_norm + SiLU` for Wan / Anima / Qwen-Image 3D VAEs (**2.8–2.9x** faster).
+   - **`CausalConv3d(T=1)` → 2D `F.conv2d` fast path**: automatically accelerates image decoding on 3D VAEs (Anima, Qwen-Image / 2.1, Wan 2.1/2.2, Hunyuan, LTX) by **1.27–1.58x**.
+   - **Smart per-op MIOpen guard**: keeps MIOpen fast on safe 2D convolutions (`im2col < 3.2 GB`), automatically disables MIOpen only for oversized BF16 2D layers (preventing >4 GB `GemmFwdRest` GPU hangs on `1024×1536` BF16 SDXL VAE), `T > 1` BF16 3D convolutions, and `vae2_2.WanVAE` (`strip_apply` in Qwen-Image 2.1 / Wan 2.2 VAE, preventing >90s cold strip-compile stalls on `gfx1151`).
+   - **Fused VAE Norm + SiLU**: fused `GroupNorm + SiLU` for 2D `ResnetBlock` VAEs (SDXL/SD3/Flux) and fused channel-first `RMS_norm + SiLU` for Wan 2.1 (`vae.ResidualBlock`) & Wan 2.2 / Qwen-Image 2.1 (`vae2_2.ResidualBlock`) VAEs (**2.8–2.9x** faster norm+act).
 
 ### Layer 2 — Architecture Boosters (Cross-Op Fusions)
 Optional model-family boosters layered on top of Layer 1 for cross-op fusions that require block-level knowledge without Triton/Inductor:
@@ -49,9 +49,20 @@ End-to-end generation time (**Sampling + VAE Decode**, warm GPU, Euler sampler) 
 | **Anima Turbo** (no-CFG, + Wan 2.1 VAE) | 8 | 6.77 s *(1.29 it/s)* | 6.34 s *(1.34 it/s)* | **5.97 s** *(1.43 it/s)* | **1.13x** *(-0.80 s)* | 57.1 dB |
 | **ILXL / SDXL** (CFG, + SDXL BF16 VAE) | 20 | 10.73 s *(2.01 it/s)* | 10.21 s *(2.10 it/s)* | **10.18 s** *(2.11 it/s)* | **1.05x** *(-0.55 s)* | 74.4 dB |
 
-Standalone `1024×1024` BF16 VAE decode included in the totals above:
-- **Wan 2.1 VAE** (Anima / Qwen-Image): `0.59 s → 0.38 s` (**1.55x**, PSNR `60.3 dB`)
-- **SDXL BF16 VAE**: `0.77 s → 0.68 s` (**1.13x**, PSNR `60.9 dB`)
+Standalone `1024×1024` BF16 VAE decode & `ModelPatcherDynamic` (`comfy-aimdo` DynamicVRAM ON) per-step verification:
+
+| Workload (`aimdo=True`, `1024×1024` unless noted) | Baseline | Optimized | Speedup | PSNR |
+| :--- | :---: | :---: | :---: | :---: |
+| **Anima Base** (`1024×1024`, CFG B=2) | `1550.4 ms/step` | **`1357.3 ms/step`** | **1.14x** *(-193 ms)* | `57.2 dB` |
+| **Anima Base** (`1024×1536`, CFG B=2) | `2486.7 ms/step` | **`2164.6 ms/step`** | **1.15x** *(-322 ms)* | `57.7 dB` |
+| **ILXL / SDXL** (`1024×1024`, CFG B=2) | `505.3 ms/step` | **`472.7 ms/step`** | **1.07x** *(-33 ms)* | `81.5 dB` |
+| **Qwen-Image 2.1 Turbo** (`int8_convrot`, B=1) | `2244.5 ms/step` | **`2169.1 ms/step`** | **1.03x** *(**1.45x** at `2048²`)* | **`inf dB`** |
+| **Qwen-Image 2.1 VAE** (`vae2_2.WanVAE`, `1024×1024`) | `1471.6 ms` | **`1155.9 ms`** | **1.27x** *(+ avoids >90s MIOpen stall)* | `57.2 dB` |
+| **Wan 2.1 VAE** (Anima / Qwen-Image, `1024×1024`) | `590 ms` | **`380 ms`** | **1.55x** | `60.3 dB` |
+| **SDXL BF16 VAE** (`1024×1024`) | `770 ms` | **`680 ms`** | **1.13x** | `60.9 dB` |
+| **Moss-Image Turbo** (`int8_convrot`, B=1) | `1647.1 ms/step` | **`1642.1 ms/step`** | **1.00x** *(already `comfy_kitchen`-fused)* | **`inf dB`** |
+
+> **Note on Qwen-Image 2.1 & Moss-Image (`int8_convrot`)**: Both models natively call `comfy_kitchen` fused HIP kernels (`rms_rope`, `adaln`, `linear_input_act`), so at `1024×1024` (`ds=16`, 4096 tokens) their DiTs stay bit-exact (`PSNR = inf dB`), while Qwen-Image 2.1 still benefits substantially from the **1.27x** `vae2_2.WanVAE` accelerator (+ MIOpen strip-compile stall guard) and **1.45x** high-resolution attention transpose acceleration.
 
 ---
 

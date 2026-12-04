@@ -31,6 +31,7 @@ from .hip_runtime import (
     hip_transpose_bhld_to_blhd_sdxl,
     hip_layernorm_raw,
     hip_rmsnorm_raw,
+    hip_groupnorm_raw,
     hip_geglu,
     hip_emb_groupnorm_silu_fp16,
     hip_groupnorm_silu_bf16,
@@ -63,8 +64,8 @@ def install_universal_ck_attention() -> bool:
         if not (ck_hip.int8_attention_is_available() and "attention_scale" in _sig and "attn_mask" in _sig):
             return False
 
-        # 1. Wrap ck_hip.sage_int8_sdpa so EVERY caller (even pre-imported ones) gets
-        #    7.9x faster BLHD->BHLD contiguous inputs instead of strided L2/DRAM thrashing.
+        # 1. Wrap ck_hip.sage_int8_sdpa & sage_int8_quantize so EVERY caller (including masked
+        #    attention and pre-imported callers) gets 7.9x faster BLHD->BHLD contiguous inputs.
         orig_sage_sdpa = ck_hip.sage_int8_sdpa
         if not getattr(orig_sage_sdpa, "_rocm_opt_wrapped", False):
             def _fast_sage_int8_sdpa(q, k, v, *, attention_scale, attn_mask):
@@ -75,6 +76,17 @@ def install_universal_ck_attention() -> bool:
             _fast_sage_int8_sdpa._rocm_opt_wrapped = True
             _fast_sage_int8_sdpa._rocm_opt_orig = orig_sage_sdpa
             ck_hip.sage_int8_sdpa = _fast_sage_int8_sdpa
+
+        orig_sage_quant = getattr(ck_hip, "sage_int8_quantize", None)
+        if orig_sage_quant is not None and not getattr(orig_sage_quant, "_rocm_opt_wrapped", False):
+            def _fast_sage_int8_quantize(q, k, v, **q_kwargs):
+                q = hip_ensure_bhld_contiguous(q)
+                k = hip_ensure_bhld_contiguous(k)
+                v = hip_ensure_bhld_contiguous(v)
+                return orig_sage_quant(q, k, v, **q_kwargs)
+            _fast_sage_int8_quantize._rocm_opt_wrapped = True
+            _fast_sage_int8_quantize._rocm_opt_orig = orig_sage_quant
+            ck_hip.sage_int8_quantize = _fast_sage_int8_quantize
 
         # 2. Replace container_function on attention_comfy_kitchen_int8 in-place so ALL models
         #    that already imported optimized_attention use single-call sage_int8_sdpa directly.
@@ -94,9 +106,9 @@ def install_universal_ck_attention() -> bool:
                         dim_head = qt.shape[-1] if skip_reshape else qt.shape[-1] // heads
                         if dim_head in (64, 128):
                             if not skip_reshape:
-                                qt = qt.view(b, -1, heads, dim_head).transpose(1, 2)
-                                kt = kt.view(b, -1, heads, dim_head).transpose(1, 2)
-                                vt = vt.view(b, -1, heads, dim_head).transpose(1, 2)
+                                qt = qt.reshape(b, -1, heads, dim_head).transpose(1, 2)
+                                kt = kt.reshape(b, -1, heads, dim_head).transpose(1, 2)
+                                vt = vt.reshape(b, -1, heads, dim_head).transpose(1, 2)
                             if qt.shape[1] == kt.shape[1] == vt.shape[1]:
                                 qt = hip_ensure_bhld_contiguous(qt)
                                 kt = hip_ensure_bhld_contiguous(kt)
@@ -148,7 +160,7 @@ def install_universal_ops() -> bool:
 
         patched = []
         for ops_cls in (comfy_ops.disable_weight_init, comfy_ops.manual_cast):
-            # LayerNorm
+            # LayerNorm (both plain forward AND aimdo/cast forward_comfy_cast_weights)
             ln_cls = getattr(ops_cls, "LayerNorm", None)
             if ln_cls is not None and not getattr(ln_cls.forward, "_rocm_opt_wrapped", False):
                 orig_ln_fwd = ln_cls.forward
@@ -165,9 +177,25 @@ def install_universal_ops() -> bool:
                     _ln_fwd._rocm_opt_wrapped = True
                     return _ln_fwd
                 ln_cls.forward = _make_ln_fwd(orig_ln_fwd)
+
+                if hasattr(ln_cls, "forward_comfy_cast_weights") and not getattr(ln_cls.forward_comfy_cast_weights, "_rocm_opt_wrapped", False):
+                    orig_ln_cast = ln_cls.forward_comfy_cast_weights
+                    def _make_ln_cast(orig):
+                        def _ln_cast(self, input):
+                            if len(self.normalized_shape) == 1 and input.is_cuda and input.is_contiguous() and input.dtype in (torch.float16, torch.bfloat16):
+                                target = self if self.weight is not None else None
+                                with comfy_ops.CastBiasWeightContext(target, input, offloadable=True) as (weight, bias):
+                                    out = hip_layernorm_raw(input, weight, bias, self.eps)
+                                    if out is not None:
+                                        return out
+                                    return F.layer_norm(input, self.normalized_shape, weight, bias, self.eps)
+                            return orig(self, input)
+                        _ln_cast._rocm_opt_wrapped = True
+                        return _ln_cast
+                    ln_cls.forward_comfy_cast_weights = _make_ln_cast(orig_ln_cast)
                 patched.append(f"{ops_cls.__name__}.LayerNorm")
 
-            # RMSNorm
+            # RMSNorm (both plain forward AND aimdo/cast forward_comfy_cast_weights)
             rms_cls = getattr(ops_cls, "RMSNorm", None)
             if rms_cls is not None and not getattr(rms_cls.forward, "_rocm_opt_wrapped", False):
                 orig_rms_fwd = rms_cls.forward
@@ -185,9 +213,25 @@ def install_universal_ops() -> bool:
                     _rms_fwd._rocm_opt_wrapped = True
                     return _rms_fwd
                 rms_cls.forward = _make_rms_fwd(orig_rms_fwd)
+
+                if hasattr(rms_cls, "forward_comfy_cast_weights") and not getattr(rms_cls.forward_comfy_cast_weights, "_rocm_opt_wrapped", False):
+                    orig_rms_cast = rms_cls.forward_comfy_cast_weights
+                    def _make_rms_cast(orig):
+                        def _rms_cast(self, input):
+                            if len(self.normalized_shape) == 1 and input.is_cuda and input.is_contiguous() and input.dtype in (torch.float16, torch.bfloat16):
+                                eps = self.eps if self.eps is not None else torch.finfo(input.dtype).eps
+                                with self.cast_weight(input) as (weight, _):
+                                    out = hip_rmsnorm_raw(input, weight, eps)
+                                    if out is not None:
+                                        return out
+                                    return F.rms_norm(input, self.normalized_shape, weight, self.eps)
+                            return orig(self, input)
+                        _rms_cast._rocm_opt_wrapped = True
+                        return _rms_cast
+                    rms_cls.forward_comfy_cast_weights = _make_rms_cast(orig_rms_cast)
                 patched.append(f"{ops_cls.__name__}.RMSNorm")
 
-            # GroupNorm (non-SiLU standalone GroupNorm in UNets/VAEs)
+            # GroupNorm (both plain forward AND aimdo/cast forward_comfy_cast_weights)
             gn_cls = getattr(ops_cls, "GroupNorm", None)
             if gn_cls is not None and not getattr(gn_cls.forward, "_rocm_opt_wrapped", False):
                 orig_gn_fwd = gn_cls.forward
@@ -196,19 +240,29 @@ def install_universal_ops() -> bool:
                         if (not self.comfy_cast_weights
                                 and not self.weight_function and not self.bias_function
                                 and input.ndim == 4 and input.is_cuda and input.is_contiguous()
-                                and input.dtype in (torch.float16, torch.bfloat16)
-                                and self.weight is not None and self.bias is not None
-                                and self.weight.is_cuda and self.bias.is_cuda
-                                and self.weight.dtype == input.dtype and self.bias.dtype == input.dtype
-                                and ((input.shape[2] * input.shape[3]) & 7) == 0
-                                and (input.data_ptr() & 15) == 0):
-                            if input.dtype == torch.float16:
-                                return hip_emb_groupnorm_silu_fp16(input, None, self, do_silu=False)
-                            return hip_groupnorm_silu_bf16(input, self, do_silu=False)
+                                and input.dtype in (torch.float16, torch.bfloat16)):
+                            out = hip_groupnorm_raw(input, self.weight, self.bias, self.num_groups, self.eps, do_silu=False)
+                            if out is not None:
+                                return out
                         return orig(self, input)
                     _gn_fwd._rocm_opt_wrapped = True
                     return _gn_fwd
                 gn_cls.forward = _make_gn_fwd(orig_gn_fwd)
+
+                if hasattr(gn_cls, "forward_comfy_cast_weights") and not getattr(gn_cls.forward_comfy_cast_weights, "_rocm_opt_wrapped", False):
+                    orig_gn_cast = gn_cls.forward_comfy_cast_weights
+                    def _make_gn_cast(orig):
+                        def _gn_cast(self, input):
+                            if input.ndim == 4 and input.is_cuda and input.is_contiguous() and input.dtype in (torch.float16, torch.bfloat16):
+                                with comfy_ops.CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
+                                    out = hip_groupnorm_raw(input, weight, bias, self.num_groups, self.eps, do_silu=False)
+                                    if out is not None:
+                                        return out
+                                    return F.group_norm(input, self.num_groups, weight, bias, self.eps)
+                            return orig(self, input)
+                        _gn_cast._rocm_opt_wrapped = True
+                        return _gn_cast
+                    gn_cls.forward_comfy_cast_weights = _make_gn_cast(orig_gn_cast)
                 patched.append(f"{ops_cls.__name__}.GroupNorm")
 
         # GEGLU
@@ -299,6 +353,10 @@ def apply_wan_vae_optimizations(vae) -> int:
         import comfy.ldm.wan.vae as wan_vae_mod
     except Exception:
         return 0
+    try:
+        import comfy.ldm.wan.vae2_2 as wan_vae22_mod
+    except Exception:
+        wan_vae22_mod = None
 
     patched_rb = 0
     patched_rms = 0
@@ -306,7 +364,7 @@ def apply_wan_vae_optimizations(vae) -> int:
     if fsm is None:
         return 0
 
-    # 1. Fuse RMS_norm + SiLU pairs inside Wan ResidualBlock
+    # 1. Fuse RMS_norm + SiLU pairs inside Wan 2.1 & Wan 2.2 / Qwen-Image 2.1 ResidualBlocks
     for m in fsm.modules():
         if isinstance(m, wan_vae_mod.ResidualBlock):
             res_seq = m.residual
@@ -349,6 +407,39 @@ def apply_wan_vae_optimizations(vae) -> int:
                         return h2 + rb.shortcut(old_x)
                     return _fwd
                 m.forward = _make_wan_rb(m, orig_fwd)
+                patched_rb += 1
+
+        elif wan_vae22_mod is not None and isinstance(m, wan_vae22_mod.ResidualBlock):
+            res_seq = m.residual
+            if (len(res_seq) == 7
+                    and isinstance(res_seq[0], wan_vae_mod.RMS_norm)
+                    and isinstance(res_seq[1], torch.nn.SiLU)
+                    and isinstance(res_seq[2], wan_vae_mod.CausalConv3d)
+                    and isinstance(res_seq[3], wan_vae_mod.RMS_norm)
+                    and isinstance(res_seq[4], torch.nn.SiLU)
+                    and isinstance(res_seq[6], wan_vae_mod.CausalConv3d)):
+                orig_fwd = m.forward
+                def _make_wan22_rb(rb, orig):
+                    n1, c1, n2, c2 = rb.residual[0], rb.residual[2], rb.residual[3], rb.residual[6]
+                    def _strip_body(s):
+                        if not s.is_cuda or s.dtype not in (torch.bfloat16, torch.float16) or not n1.channel_first or not n2.channel_first:
+                            return rb.residual(s).add_(rb.shortcut(s))
+                        s_c = s if s.is_contiguous() else s.contiguous()
+                        h = hip_wan_vae_rmsnorm_silu(s_c, n1.gamma, n1.bias, n1.scale, do_silu=True)
+                        if h is None:
+                            h = F.silu(n1(s_c))
+                        h = c1(h)
+                        h2 = hip_wan_vae_rmsnorm_silu(h, n2.gamma, n2.bias, n2.scale, do_silu=True)
+                        if h2 is None:
+                            h2 = F.silu(n2(h))
+                        h2 = c2(h2)
+                        return h2.add_(rb.shortcut(s_c))
+                    def _fwd(x, feat_cache=None, feat_idx=[0]):
+                        if feat_cache is None:
+                            return wan_vae22_mod.strip_apply(_strip_body, x, halo=2)
+                        return orig(x, feat_cache=feat_cache, feat_idx=feat_idx)
+                    return _fwd
+                m.forward = _make_wan22_rb(m, orig_fwd)
                 patched_rb += 1
 
         # Also accelerate standalone Wan RMS_norm (e.g. decoder.head[0], AttentionBlock.norm)
@@ -435,18 +526,31 @@ def install_universal_vae_and_conv() -> bool:
             def _patch_vae_if_needed(vae_obj):
                 if getattr(vae_obj, "vae_dtype", None) not in (torch.bfloat16, torch.float16):
                     return
-                ldim = getattr(vae_obj, "latent_dim", 2)
-                if ldim == 2:
-                    apply_2d_vae_optimizations(vae_obj)
-                elif ldim == 3:
-                    apply_wan_vae_optimizations(vae_obj)
+                apply_2d_vae_optimizations(vae_obj)
+                apply_wan_vae_optimizations(vae_obj)
+
+            def _needs_striped_vae_cudnn_guard(vae_obj) -> bool:
+                # Wan 2.2 / Qwen-Image 2.1 VAE uses strip_apply which produces ~20 odd strip
+                # heights per decode, triggering >90s MIOpen cold-compile stalls on gfx1151.
+                if not torch.backends.cudnn.enabled:
+                    return False
+                if getattr(vae_obj, "vae_dtype", None) != torch.bfloat16:
+                    return False
+                fsm = getattr(vae_obj, "first_stage_model", None)
+                return fsm is not None and type(fsm).__module__.endswith("wan.vae2_2")
 
             def _opt_vae_decode(self, samples_in, *args, **kwargs):
                 _patch_vae_if_needed(self)
+                if _needs_striped_vae_cudnn_guard(self):
+                    with torch.backends.cudnn.flags(enabled=False):
+                        return orig_vae_decode(self, samples_in, *args, **kwargs)
                 return orig_vae_decode(self, samples_in, *args, **kwargs)
 
             def _opt_vae_encode(self, pixel_samples, *args, **kwargs):
                 _patch_vae_if_needed(self)
+                if _needs_striped_vae_cudnn_guard(self):
+                    with torch.backends.cudnn.flags(enabled=False):
+                        return orig_vae_encode(self, pixel_samples, *args, **kwargs)
                 return orig_vae_encode(self, pixel_samples, *args, **kwargs)
 
             _opt_vae_decode._rocm_opt_wrapped = True

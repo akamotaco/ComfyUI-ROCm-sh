@@ -77,22 +77,25 @@ def apply_sdxl_optimizations(
     unet._rocm_sdxl_cfg = cfg
     stats = {"st": 0, "block": 0, "resblock": 0}
 
-    # 1. Cross-Attention K/V static cache
-    kv_state = {"valid": False, "ref_ctx": None, "cache": {}, "cross_modules": []}
+    # 1. Cross-Attention K/V static cache (aimdo / DynamicVRAM compatible)
+    kv_state = {"valid": False, "ref_ctx": None, "ref_wsig": None, "cache": {}, "cross_modules": []}
     unet._rocm_sdxl_kv_state = kv_state
 
     def _can_cache_ca(ca) -> bool:
         return (
             not getattr(ca.to_k, "weight_function", [])
             and not getattr(ca.to_v, "weight_function", [])
-            and not getattr(ca.to_k, "comfy_cast_weights", False)
-            and not getattr(ca.to_v, "comfy_cast_weights", False)
             and not getattr(ca.to_k, "_forward_hooks", {})
             and not getattr(ca.to_v, "_forward_hooks", {})
             and "forward" not in ca.to_k.__dict__
             and "forward" not in ca.to_v.__dict__
-            and ca.to_k.weight is not None and ca.to_k.weight.is_cuda
-            and ca.to_v.weight is not None and ca.to_v.weight.is_cuda
+        )
+
+    def _kv_wsig():
+        return tuple(
+            (id(getattr(ca.to_k, "weight_lowvram_function", None)),
+             id(getattr(ca.to_v, "weight_lowvram_function", None)))
+            for ca in kv_state["cross_modules"]
         )
 
     def _compute_kv_into(ca, context, dst_k=None, dst_v=None):
@@ -111,12 +114,17 @@ def apply_sdxl_optimizations(
             kv_state["valid"] = False
             kv_state["cache"].clear()
             kv_state["ref_ctx"] = None
+            kv_state["ref_wsig"] = None
             return
+        wsig = _kv_wsig()
         ref = kv_state["ref_ctx"]
-        if ref is not None and ref.shape == context.shape and ref.dtype == context.dtype and torch.equal(ref, context):
+        if (ref is not None and kv_state["ref_wsig"] == wsig
+                and ref.shape == context.shape and ref.dtype == context.dtype
+                and torch.equal(ref, context)):
             kv_state["valid"] = True
             return
         same_shape = (ref is not None and ref.shape == context.shape and ref.dtype == context.dtype)
+        kv_state["ref_wsig"] = wsig
         if same_shape and kv_state["cache"]:
             ref.copy_(context)
             for ca in kv_state["cross_modules"]:
@@ -247,6 +255,8 @@ def apply_sdxl_optimizations(
                     emb_out = None
                     if not rb.skip_t_emb:
                         emb_out = rb.emb_layers(emb).type(h.dtype)
+                        while emb_out.ndim < h.ndim:
+                            emb_out = emb_out[..., None]
                     h = hip_emb_groupnorm_silu_fp16(h, emb_out, rb.out_layers[0], do_silu=True)
                     h = rb.out_layers[3](h)
                     return rb.skip_connection(x) + h

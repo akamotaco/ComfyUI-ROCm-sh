@@ -25,6 +25,7 @@ import torch.nn.functional as F
 
 from .hip_runtime import (
     init_hip_kernels,
+    weight_bias_ctx,
     hip_adaln_bf16,
     hip_gated_res_adaln_bf16,
     hip_qkv_rms_rope_transpose_bf16,
@@ -49,15 +50,21 @@ def _is_plain_linear(mod) -> bool:
     )
 
 
-def _is_plain_rmsnorm(mod) -> bool:
+def _can_fast_rmsnorm(mod) -> bool:
     return (
-        not getattr(mod, "comfy_cast_weights", False)
-        and not getattr(mod, "weight_function", [])
-        and not getattr(mod, "_forward_hooks", {})
+        not getattr(mod, "_forward_hooks", {})
+        and not getattr(mod, "_forward_pre_hooks", {})
         and "forward" not in mod.__dict__
-        and mod.weight is not None
-        and mod.weight.is_cuda
-        and mod.weight.dtype == torch.bfloat16
+        and getattr(mod, "weight", None) is not None
+    )
+
+
+def _can_cache_proj(mod) -> bool:
+    return (
+        not getattr(mod, "weight_function", [])
+        and not getattr(mod, "_forward_hooks", {})
+        and not getattr(mod, "_forward_pre_hooks", {})
+        and "forward" not in mod.__dict__
     )
 
 
@@ -137,8 +144,8 @@ def apply_anima_optimizations(
     qkv_cache: dict[int, tuple] = {}
     dm._rocm_anima_qkv_cache = qkv_cache
 
-    # Cross-Attention static K/V cache across denoising steps
-    kv_state = {"valid": False, "ref_ctx": None, "cache": {}, "alloc_gen": 0}
+    # Cross-Attention static K/V cache across denoising steps (aimdo / DynamicVRAM compatible)
+    kv_state = {"valid": False, "ref_ctx": None, "ref_wsig": None, "cache": {}, "alloc_gen": 0}
     dm._rocm_anima_kv_state = kv_state
 
     qkv_alloc_gen = [0]
@@ -169,15 +176,27 @@ def apply_anima_optimizations(
     def _can_cache_cross_kv() -> bool:
         for blk in dm.blocks:
             ca = blk.cross_attn
-            if not (_is_plain_linear(ca.k_proj) and _is_plain_linear(ca.v_proj) and _is_plain_rmsnorm(ca.k_norm)):
+            if not (_can_cache_proj(ca.k_proj) and _can_cache_proj(ca.v_proj) and _can_fast_rmsnorm(ca.k_norm)):
                 return False
         return True
+
+    def _kv_wsig():
+        return tuple(
+            (id(getattr(blk.cross_attn.k_proj, "weight_lowvram_function", None)),
+             id(getattr(blk.cross_attn.v_proj, "weight_lowvram_function", None)),
+             id(getattr(blk.cross_attn.k_norm, "weight_lowvram_function", None)))
+            for blk in dm.blocks
+        )
 
     def _compute_cross_kv(ca, context: torch.Tensor, dst_k=None, dst_v=None):
         b, s_ctx, _ = context.shape
         h = ca.n_heads
-        k_proj = ca.k_proj(context)
-        k = hip_qnorm_transpose_bf16(k_proj, ca.k_norm.weight, b, s_ctx, h, ca.k_norm.eps)
+        k_proj = ca.k_proj(context).contiguous()
+        with weight_bias_ctx(ca.k_norm, k_proj) as (kw, _):
+            if kw is not None and kw.is_cuda and kw.dtype == torch.bfloat16 and kw.is_contiguous():
+                k = hip_qnorm_transpose_bf16(k_proj, kw, b, s_ctx, h, ca.k_norm.eps)
+            else:
+                k = hip_ensure_bhld_contiguous(ca.k_norm(k_proj.view(b, s_ctx, h, 128)).transpose(1, 2))
         v = hip_ensure_bhld_contiguous(ca.v_proj(context).view(b, s_ctx, h, 128).transpose(1, 2))
         if dst_k is not None:
             dst_k.copy_(k)
@@ -190,12 +209,17 @@ def apply_anima_optimizations(
             kv_state["valid"] = False
             kv_state["cache"].clear()
             kv_state["ref_ctx"] = None
+            kv_state["ref_wsig"] = None
             return
+        wsig = _kv_wsig()
         ref = kv_state["ref_ctx"]
-        if ref is not None and ref.shape == context.shape and ref.dtype == context.dtype and torch.equal(ref, context):
+        if (ref is not None and kv_state["ref_wsig"] == wsig
+                and ref.shape == context.shape and ref.dtype == context.dtype
+                and torch.equal(ref, context)):
             kv_state["valid"] = True
             return
         same_shape = (ref is not None and ref.shape == context.shape and ref.dtype == context.dtype)
+        kv_state["ref_wsig"] = wsig
         if same_shape and kv_state["cache"]:
             ref.copy_(context)
             for idx, blk in enumerate(dm.blocks):
@@ -271,21 +295,23 @@ def apply_anima_optimizations(
             ca = blk.cross_attn
 
             # ---- 1. Self-Attention ----
-            if use_hip_rope and _is_plain_rmsnorm(sa.q_norm) and _is_plain_rmsnorm(sa.k_norm):
+            if use_hip_rope and _can_fast_rmsnorm(sa.q_norm) and _can_fast_rmsnorm(sa.k_norm):
                 w_qkv = _get_fused_qkv_weight(i, sa)
                 if w_qkv is not None:
                     qkv = F.linear(n_in, w_qkv)
-                    q_bhld, k_bhld, v_bhld = hip_qkv_rms_rope_transpose_bf16(
-                        qkv, cos_tab, sin_tab, sa.q_norm.weight, sa.k_norm.weight, B, L, n_heads, sa.q_norm.eps
-                    )
+                    with weight_bias_ctx(sa.q_norm, qkv) as (qw, _), weight_bias_ctx(sa.k_norm, qkv) as (kw, _):
+                        q_bhld, k_bhld, v_bhld = hip_qkv_rms_rope_transpose_bf16(
+                            qkv, cos_tab, sin_tab, qw.contiguous(), kw.contiguous(), B, L, n_heads, sa.q_norm.eps
+                        )
                     del qkv
                 else:
                     q_p = sa.q_proj(n_in).contiguous()
                     k_p = sa.k_proj(n_in).contiguous()
                     v_p = sa.v_proj(n_in).contiguous()
-                    q_bhld, k_bhld, v_bhld = hip_qkv_sep_rms_rope_transpose_bf16(
-                        q_p, k_p, v_p, cos_tab, sin_tab, sa.q_norm.weight, sa.k_norm.weight, B, L, n_heads, sa.q_norm.eps
-                    )
+                    with weight_bias_ctx(sa.q_norm, q_p) as (qw, _), weight_bias_ctx(sa.k_norm, k_p) as (kw, _):
+                        q_bhld, k_bhld, v_bhld = hip_qkv_sep_rms_rope_transpose_bf16(
+                            q_p, k_p, v_p, cos_tab, sin_tab, qw.contiguous(), kw.contiguous(), B, L, n_heads, sa.q_norm.eps
+                        )
                     del q_p, k_p, v_p
                 sa_attn_out = _run_sdpa(q_bhld, k_bhld, v_bhld, sa)
                 del q_bhld, k_bhld, v_bhld
@@ -305,17 +331,19 @@ def apply_anima_optimizations(
             del sa_out
 
             # ---- 2. Cross-Attention ----
-            if use_hip_rope and _is_plain_rmsnorm(ca.q_norm):
+            if use_hip_rope and _can_fast_rmsnorm(ca.q_norm):
                 cq_proj = ca.q_proj(n_ca).contiguous()
-                cq_bhld = hip_qnorm_transpose_bf16(cq_proj, ca.q_norm.weight, B, L, n_heads, ca.q_norm.eps)
+                with weight_bias_ctx(ca.q_norm, cq_proj) as (cqw, _):
+                    cq_bhld = hip_qnorm_transpose_bf16(cq_proj, cqw.contiguous(), B, L, n_heads, ca.q_norm.eps)
                 del cq_proj
                 if kv_state["valid"] and i in kv_state["cache"]:
                     ck_bhld, cv_bhld = kv_state["cache"][i]
                 else:
                     s_ctx = context.shape[1]
                     ck_proj = ca.k_proj(context).contiguous()
-                    if _is_plain_rmsnorm(ca.k_norm):
-                        ck_bhld = hip_qnorm_transpose_bf16(ck_proj, ca.k_norm.weight, B, s_ctx, n_heads, ca.k_norm.eps)
+                    if _can_fast_rmsnorm(ca.k_norm):
+                        with weight_bias_ctx(ca.k_norm, ck_proj) as (ckw, _):
+                            ck_bhld = hip_qnorm_transpose_bf16(ck_proj, ckw.contiguous(), B, s_ctx, n_heads, ca.k_norm.eps)
                     else:
                         ck_bhld = hip_ensure_bhld_contiguous(ca.k_norm(ck_proj.view(B, s_ctx, n_heads, 128)).transpose(1, 2))
                     cv_bhld = hip_ensure_bhld_contiguous(ca.v_proj(context).view(B, s_ctx, n_heads, 128).transpose(1, 2))

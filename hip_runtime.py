@@ -11,6 +11,7 @@ import os
 import time
 import ctypes
 import logging
+import contextlib
 import torch
 import torch.nn.functional as F
 
@@ -337,111 +338,6 @@ extern "C" __global__ void fast_rmsnorm_small_fp16(
             dst[i0] = (f16)(v0 * inv);
             dst[i1] = (f16)(v1 * inv);
         }
-    }
-}
-
-// General RMSNorm (D <= 4096, D % 8 == 0)
-extern "C" __global__ void fast_rmsnorm_bf16(
-    const u16* __restrict__ x,
-    const u16* __restrict__ w,
-    u16* __restrict__ out,
-    int M, int D, float eps)
-{
-    int row = blockIdx.x;
-    if (row >= M) return;
-    int tid = threadIdx.x;
-    int vec_D = D >> 3;
-
-    float vals[8];
-    float local_sq = 0.0f;
-    if (tid < vec_D) {
-        size_t off = (size_t)row * vec_D + tid;
-        u16x8 xv = reinterpret_cast<const u16x8*>(x)[off];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float xf = bf16_to_f32(xv[i]);
-            vals[i] = xf;
-            local_sq += xf * xf;
-        }
-    }
-    local_sq = warp_reduce_sum(local_sq);
-    __shared__ float smem_sq[16];
-    int lane = tid & 31;
-    int wid  = tid >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    if (lane == 0) smem_sq[wid] = local_sq;
-    __syncthreads();
-    if (tid == 0) {
-        float q = 0.0f;
-        for (int ww = 0; ww < nwarps; ++ww) q += smem_sq[ww];
-        smem_sq[0] = rsqrtf(q / (float)D + eps);
-    }
-    __syncthreads();
-    float inv = smem_sq[0];
-
-    if (tid < vec_D) {
-        u16x8 ov;
-        if (w != nullptr) {
-            u16x8 wv = reinterpret_cast<const u16x8*>(w)[tid];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ov[i] = f32_to_bf16(vals[i] * inv * bf16_to_f32(wv[i]));
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ov[i] = f32_to_bf16(vals[i] * inv);
-        }
-        reinterpret_cast<u16x8*>(out)[(size_t)row * vec_D + tid] = ov;
-    }
-}
-
-extern "C" __global__ void fast_rmsnorm_fp16(
-    const f16* __restrict__ x,
-    const f16* __restrict__ w,
-    f16* __restrict__ out,
-    int M, int D, float eps)
-{
-    int row = blockIdx.x;
-    if (row >= M) return;
-    int tid = threadIdx.x;
-    int vec_D = D >> 3;
-
-    float vals[8];
-    float local_sq = 0.0f;
-    if (tid < vec_D) {
-        size_t off = (size_t)row * vec_D + tid;
-        f16x8 xv = reinterpret_cast<const f16x8*>(x)[off];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float xf = (float)xv[i];
-            vals[i] = xf;
-            local_sq += xf * xf;
-        }
-    }
-    local_sq = warp_reduce_sum(local_sq);
-    __shared__ float smem_sq[16];
-    int lane = tid & 31;
-    int wid  = tid >> 5;
-    int nwarps = (blockDim.x + 31) >> 5;
-    if (lane == 0) smem_sq[wid] = local_sq;
-    __syncthreads();
-    if (tid == 0) {
-        float q = 0.0f;
-        for (int ww = 0; ww < nwarps; ++ww) q += smem_sq[ww];
-        smem_sq[0] = rsqrtf(q / (float)D + eps);
-    }
-    __syncthreads();
-    float inv = smem_sq[0];
-
-    if (tid < vec_D) {
-        f16x8 ov;
-        if (w != nullptr) {
-            f16x8 wv = reinterpret_cast<const f16x8*>(w)[tid];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ov[i] = (f16)(vals[i] * inv * (float)wv[i]);
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ov[i] = (f16)(vals[i] * inv);
-        }
-        reinterpret_cast<f16x8*>(out)[(size_t)row * vec_D + tid] = ov;
     }
 }
 
@@ -1170,8 +1066,6 @@ _KERNEL_NAMES = [
     "fast_layernorm_bf16",
     "fast_rmsnorm_small_bf16",
     "fast_rmsnorm_small_fp16",
-    "fast_rmsnorm_bf16",
-    "fast_rmsnorm_fp16",
     "fused_geglu_fp16_exact",
     "fused_geglu_bf16_exact",
     "fused_emb_groupnorm_silu_fp16",
@@ -1370,14 +1264,14 @@ def hip_layernorm_raw(x: torch.Tensor, w: torch.Tensor | None, b: torch.Tensor |
     if _HIP_MOD is None or not x.is_cuda or not x.is_contiguous() or x.dtype not in (torch.float16, torch.bfloat16):
         return None
     D = x.shape[-1]
-    if D > 4096 or (D & 7) != 0 or (x.data_ptr() & 15) != 0:
+    if D > 2048 or (D & 7) != 0 or (x.data_ptr() & 15) != 0:
         return None
     if w is not None and (not w.is_cuda or w.dtype != x.dtype or not w.is_contiguous() or (w.data_ptr() & 15) != 0):
         return None
     if b is not None and (not b.is_cuda or b.dtype != x.dtype or not b.is_contiguous() or (b.data_ptr() & 15) != 0):
         return None
     M = x.numel() // D
-    if M == 0:
+    if M < 1024:
         return None
     out = torch.empty_like(x)
     blk = ((D >> 3) + 31) // 32 * 32
@@ -1392,12 +1286,26 @@ def hip_layernorm_raw(x: torch.Tensor, w: torch.Tensor | None, b: torch.Tensor |
     return out
 
 
+@contextlib.contextmanager
+def weight_bias_ctx(mod, x: torch.Tensor):
+    """Resolves module (weight, bias) on x's device/dtype cleanly under both aimdo DynamicVRAM and plain CUDA."""
+    if (getattr(mod, "comfy_cast_weights", False)
+            or getattr(mod, "weight_function", [])
+            or getattr(mod, "bias_function", [])):
+        import comfy.ops as comfy_ops
+        target = mod if getattr(mod, "weight", None) is not None else None
+        with comfy_ops.CastBiasWeightContext(target, x, offloadable=True) as (w, b):
+            yield w, b
+    else:
+        yield getattr(mod, "weight", None), getattr(mod, "bias", None)
+
+
 def hip_layernorm(x: torch.Tensor, ln: torch.nn.LayerNorm) -> torch.Tensor:
-    if (not getattr(ln, "comfy_cast_weights", False)
-            and not getattr(ln, "weight_function", []) and not getattr(ln, "bias_function", [])):
-        res = hip_layernorm_raw(x, ln.weight, ln.bias, ln.eps)
-        if res is not None:
-            return res
+    if _HIP_MOD is not None and x.is_cuda and x.is_contiguous() and x.dtype in (torch.float16, torch.bfloat16):
+        with weight_bias_ctx(ln, x) as (w, b):
+            res = hip_layernorm_raw(x, w, b, ln.eps)
+            if res is not None:
+                return res
     return ln(x)
 
 
@@ -1405,94 +1313,130 @@ def hip_rmsnorm_raw(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torc
     if _HIP_MOD is None or not x.is_cuda or not x.is_contiguous() or x.dtype not in (torch.float16, torch.bfloat16):
         return None
     D = x.shape[-1]
+    if D not in (64, 128):
+        return None
     if w is not None and (not w.is_cuda or w.dtype != x.dtype or not w.is_contiguous()):
         return None
     M = x.numel() // D
     if M == 0:
         return None
-    if D in (64, 128):
-        out = torch.empty_like(x)
-        fn = "fast_rmsnorm_small_fp16" if x.dtype == torch.float16 else "fast_rmsnorm_small_bf16"
-        launch(fn, (M + 7) // 8, 256, [
-            ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(w.data_ptr() if w is not None else 0),
-            ctypes.c_void_p(out.data_ptr()),
-            ctypes.c_int(M), ctypes.c_int(D), ctypes.c_float(eps),
-        ])
-        return out
-    if D <= 4096 and (D & 7) == 0 and (x.data_ptr() & 15) == 0 and (w is None or (w.data_ptr() & 15) == 0):
-        out = torch.empty_like(x)
-        blk = ((D >> 3) + 31) // 32 * 32
-        fn = "fast_rmsnorm_fp16" if x.dtype == torch.float16 else "fast_rmsnorm_bf16"
-        launch(fn, M, blk, [
-            ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(w.data_ptr() if w is not None else 0),
-            ctypes.c_void_p(out.data_ptr()),
-            ctypes.c_int(M), ctypes.c_int(D), ctypes.c_float(eps),
-        ])
-        return out
-    return None
+    out = torch.empty_like(x)
+    fn = "fast_rmsnorm_small_fp16" if x.dtype == torch.float16 else "fast_rmsnorm_small_bf16"
+    launch(fn, (M + 7) // 8, 256, [
+        ctypes.c_void_p(x.data_ptr()),
+        ctypes.c_void_p(w.data_ptr() if w is not None else 0),
+        ctypes.c_void_p(out.data_ptr()),
+        ctypes.c_int(M), ctypes.c_int(D), ctypes.c_float(eps),
+    ])
+    return out
 
 
 def hip_add_layernorm_fp16(x: torch.Tensor, res: torch.Tensor, ln: torch.nn.LayerNorm):
     D = x.shape[-1]
-    w, b = ln.weight, ln.bias
     if (_HIP_MOD is not None and x.dtype == torch.float16 and res.dtype == torch.float16
-            and w is not None and b is not None
-            and w.is_cuda and b.is_cuda and w.dtype == torch.float16 and b.dtype == torch.float16
             and x.is_cuda and x.is_contiguous() and res.is_contiguous()
             and D <= 2048 and (D & 7) == 0
-            and not getattr(ln, "comfy_cast_weights", False)
-            and not getattr(ln, "weight_function", []) and not getattr(ln, "bias_function", [])
             and (x.data_ptr() & 15) == 0 and (res.data_ptr() & 15) == 0):
-        M = x.numel() // D
-        x_out = torch.empty_like(x)
-        n_out = torch.empty_like(x)
-        blk = ((D >> 3) + 31) // 32 * 32
-        launch("fused_add_layernorm_fp16", M, blk, [
-            ctypes.c_void_p(x.data_ptr()),
-            ctypes.c_void_p(res.data_ptr()),
-            ctypes.c_void_p(w.data_ptr()),
-            ctypes.c_void_p(b.data_ptr()),
-            ctypes.c_void_p(x_out.data_ptr()),
-            ctypes.c_void_p(n_out.data_ptr()),
-            ctypes.c_int(M), ctypes.c_int(D), ctypes.c_float(ln.eps),
-        ])
-        return x_out, n_out
+        with weight_bias_ctx(ln, x) as (w, b):
+            if (w is not None and b is not None
+                    and w.is_cuda and b.is_cuda and w.dtype == torch.float16 and b.dtype == torch.float16
+                    and w.is_contiguous() and b.is_contiguous()
+                    and (w.data_ptr() & 15) == 0 and (b.data_ptr() & 15) == 0):
+                M = x.numel() // D
+                x_out = torch.empty_like(x)
+                n_out = torch.empty_like(x)
+                blk = ((D >> 3) + 31) // 32 * 32
+                launch("fused_add_layernorm_fp16", M, blk, [
+                    ctypes.c_void_p(x.data_ptr()),
+                    ctypes.c_void_p(res.data_ptr()),
+                    ctypes.c_void_p(w.data_ptr()),
+                    ctypes.c_void_p(b.data_ptr()),
+                    ctypes.c_void_p(x_out.data_ptr()),
+                    ctypes.c_void_p(n_out.data_ptr()),
+                    ctypes.c_int(M), ctypes.c_int(D), ctypes.c_float(ln.eps),
+                ])
+                return x_out, n_out
     x_out = x + res
     return x_out, ln(x_out)
 
 
+def hip_groupnorm_raw(
+    x: torch.Tensor,
+    w: torch.Tensor | None,
+    b: torch.Tensor | None,
+    num_groups: int,
+    eps: float,
+    do_silu: bool = False,
+) -> torch.Tensor | None:
+    if _HIP_MOD is None or x.ndim != 4 or not x.is_cuda or not x.is_contiguous():
+        return None
+    if x.dtype not in (torch.float16, torch.bfloat16) or w is None or b is None:
+        return None
+    B, C, H, W = x.shape
+    HW = H * W
+    if ((HW & 7) != 0 or (x.data_ptr() & 15) != 0
+            or not w.is_cuda or not b.is_cuda
+            or w.dtype != x.dtype or b.dtype != x.dtype
+            or not w.is_contiguous() or not b.is_contiguous()):
+        return None
+    out = torch.empty_like(x)
+    if x.dtype == torch.float16:
+        launch("fused_emb_groupnorm_silu_fp16", B * num_groups, 256, [
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(w.data_ptr()),
+            ctypes.c_void_p(b.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_int(B), ctypes.c_int(C), ctypes.c_int(HW),
+            ctypes.c_int(num_groups), ctypes.c_float(eps),
+            ctypes.c_int(1 if do_silu else 0),
+        ])
+    else:
+        launch("fused_groupnorm_silu_bf16", B * num_groups, 256, [
+            ctypes.c_void_p(x.data_ptr()),
+            ctypes.c_void_p(w.data_ptr()),
+            ctypes.c_void_p(b.data_ptr()),
+            ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_int(B), ctypes.c_int(C), ctypes.c_int(HW),
+            ctypes.c_int(num_groups), ctypes.c_float(eps),
+            ctypes.c_int(1 if do_silu else 0),
+        ])
+    return out
+
+
 def hip_emb_groupnorm_silu_fp16(x: torch.Tensor, emb: torch.Tensor | None, gn: torch.nn.GroupNorm, do_silu: bool = True):
-    if _HIP_MOD is not None and x.ndim == 4:
+    if emb is not None and emb.ndim == 2 and x.ndim == 4:
+        emb = emb.view(emb.shape[0], emb.shape[1], 1, 1)
+    if (_HIP_MOD is not None and x.ndim == 4 and x.dtype == torch.float16
+            and x.is_cuda and x.is_contiguous()
+            and ((x.shape[2] * x.shape[3]) & 7) == 0 and (x.data_ptr() & 15) == 0):
         B, C, H, W = x.shape
         HW = H * W
-        w, b = gn.weight, gn.bias
-        if (x.dtype == torch.float16 and w is not None and b is not None
-                and w.is_cuda and b.is_cuda and w.dtype == torch.float16 and b.dtype == torch.float16
-                and x.is_cuda and x.is_contiguous()
-                and (HW & 7) == 0 and (x.data_ptr() & 15) == 0
-                and not getattr(gn, "comfy_cast_weights", False)
-                and not getattr(gn, "weight_function", []) and not getattr(gn, "bias_function", [])):
-            emb_ptr = 0
-            if emb is not None:
-                emb_flat = emb.reshape(B, C).contiguous()
-                if emb_flat.dtype == torch.float16 and emb_flat.is_cuda:
-                    emb_ptr = emb_flat.data_ptr()
-                else:
-                    x = x + emb
-            out = torch.empty_like(x)
-            launch("fused_emb_groupnorm_silu_fp16", B * gn.num_groups, 256, [
-                ctypes.c_void_p(x.data_ptr()),
-                ctypes.c_void_p(emb_ptr),
-                ctypes.c_void_p(w.data_ptr()),
-                ctypes.c_void_p(b.data_ptr()),
-                ctypes.c_void_p(out.data_ptr()),
-                ctypes.c_int(B), ctypes.c_int(C), ctypes.c_int(HW),
-                ctypes.c_int(gn.num_groups), ctypes.c_float(gn.eps),
-                ctypes.c_int(1 if do_silu else 0),
-            ])
-            return out
+        with weight_bias_ctx(gn, x) as (w, b):
+            if (w is not None and b is not None
+                    and w.is_cuda and b.is_cuda and w.dtype == torch.float16 and b.dtype == torch.float16
+                    and w.is_contiguous() and b.is_contiguous()):
+                emb_ptr = 0
+                emb_flat = None
+                if emb is not None:
+                    emb_flat = emb.reshape(B, C).contiguous()
+                    if emb_flat.dtype == torch.float16 and emb_flat.is_cuda:
+                        emb_ptr = emb_flat.data_ptr()
+                    else:
+                        x = x + emb
+                        emb_ptr = 0
+                out = torch.empty_like(x)
+                launch("fused_emb_groupnorm_silu_fp16", B * gn.num_groups, 256, [
+                    ctypes.c_void_p(x.data_ptr()),
+                    ctypes.c_void_p(emb_ptr),
+                    ctypes.c_void_p(w.data_ptr()),
+                    ctypes.c_void_p(b.data_ptr()),
+                    ctypes.c_void_p(out.data_ptr()),
+                    ctypes.c_int(B), ctypes.c_int(C), ctypes.c_int(HW),
+                    ctypes.c_int(gn.num_groups), ctypes.c_float(gn.eps),
+                    ctypes.c_int(1 if do_silu else 0),
+                ])
+                return out
     if emb is not None:
         x = x + emb
     y = gn(x)
@@ -1500,27 +1444,11 @@ def hip_emb_groupnorm_silu_fp16(x: torch.Tensor, emb: torch.Tensor | None, gn: t
 
 
 def hip_groupnorm_silu_bf16(x: torch.Tensor, gn: torch.nn.GroupNorm, do_silu: bool = True):
-    if _HIP_MOD is not None and x.ndim == 4:
-        B, C, H, W = x.shape
-        HW = H * W
-        w, b = gn.weight, gn.bias
-        if (x.dtype == torch.bfloat16 and w is not None and b is not None
-                and w.is_cuda and b.is_cuda and w.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
-                and x.is_cuda and x.is_contiguous()
-                and (HW & 7) == 0 and (x.data_ptr() & 15) == 0
-                and not getattr(gn, "comfy_cast_weights", False)
-                and not getattr(gn, "weight_function", []) and not getattr(gn, "bias_function", [])):
-            out = torch.empty_like(x)
-            launch("fused_groupnorm_silu_bf16", B * gn.num_groups, 256, [
-                ctypes.c_void_p(x.data_ptr()),
-                ctypes.c_void_p(w.data_ptr()),
-                ctypes.c_void_p(b.data_ptr()),
-                ctypes.c_void_p(out.data_ptr()),
-                ctypes.c_int(B), ctypes.c_int(C), ctypes.c_int(HW),
-                ctypes.c_int(gn.num_groups), ctypes.c_float(gn.eps),
-                ctypes.c_int(1 if do_silu else 0),
-            ])
-            return out
+    if _HIP_MOD is not None and x.ndim == 4 and x.dtype == torch.bfloat16 and x.is_cuda and x.is_contiguous():
+        with weight_bias_ctx(gn, x) as (w, b):
+            out = hip_groupnorm_raw(x, w, b, gn.num_groups, gn.eps, do_silu=do_silu)
+            if out is not None:
+                return out
     y = gn(x)
     return F.silu(y) if do_silu else y
 
