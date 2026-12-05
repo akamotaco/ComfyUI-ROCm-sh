@@ -24,6 +24,7 @@ Environment variables (all default 1 except HIP_GRAPH=0):
   COMFYUI_ROCM_UNIVERSAL_VAE=0    Disable universal VAE + Conv3d(T=1)->Conv2d + MIOpen guard
   COMFYUI_ROCM_ARCH_SDXL=0        Disable SDXL/ILXL architecture booster
   COMFYUI_ROCM_ARCH_ANIMA=0       Disable Anima/Cosmos architecture booster
+  COMFYUI_ROCM_SNAPREF_INT8=1     Opt-in CK INT8 SDPA for SnapRef Moss reference attention (default 0)
   COMFYUI_ROCM_HIP_GRAPH=1        Enable automatic HIP Graph capture (opt-in; default 0)
 """
 from __future__ import annotations

@@ -13,16 +13,33 @@ from __future__ import annotations
 import inspect
 import logging
 import torch
+import torch.nn.functional as F
 
 from .hip_runtime import (
     init_hip_kernels,
+    weight_bias_ctx,
+    register_unload_cleanup,
     hip_geglu,
     hip_layernorm,
     hip_add_layernorm_fp16,
     hip_emb_groupnorm_silu_fp16,
     hip_ensure_bhld_contiguous,
     hip_transpose_bhld_to_blhd_sdxl,
+    hip_transpose_qkv_bl3hd_to_3x_bhld,
 )
+
+
+def _is_fusable_sdxl_linear(mod) -> bool:
+    return (
+        not getattr(mod, "weight_function", [])
+        and not getattr(mod, "bias_function", [])
+        and getattr(mod, "weight_lowvram_function", None) is None
+        and not getattr(mod, "_forward_hooks", {})
+        and not getattr(mod, "_forward_pre_hooks", {})
+        and "forward" not in mod.__dict__
+        and getattr(mod, "weight", None) is not None
+        and getattr(mod, "bias", None) is None
+    )
 
 
 def apply_sdxl_optimizations(
@@ -77,9 +94,36 @@ def apply_sdxl_optimizations(
     unet._rocm_sdxl_cfg = cfg
     stats = {"st": 0, "block": 0, "resblock": 0}
 
-    # 1. Cross-Attention K/V static cache (aimdo / DynamicVRAM compatible)
+    # 1. Cross-Attention K/V static cache + Self-Attention Fused QKV cache (aimdo / DynamicVRAM compatible)
     kv_state = {"valid": False, "ref_ctx": None, "ref_wsig": None, "cache": {}, "cross_modules": []}
     unet._rocm_sdxl_kv_state = kv_state
+    qkv_cache: dict = {}
+    unet._rocm_sdxl_qkv_cache = qkv_cache
+
+    def _get_fused_qkv_weight(ca, ref_x: torch.Tensor) -> torch.Tensor | None:
+        qp, kp, vp = ca.to_q, ca.to_k, ca.to_v
+        if not (_is_fusable_sdxl_linear(qp) and _is_fusable_sdxl_linear(kp) and _is_fusable_sdxl_linear(vp)):
+            qkv_cache.pop(ca, None)
+            return None
+        qw0, kw0, vw0 = qp.weight, kp.weight, vp.weight
+        sig = (
+            id(qw0), qw0.data_ptr(), 0 if qw0.is_inference() else qw0._version,
+            id(kw0), kw0.data_ptr(), 0 if kw0.is_inference() else kw0._version,
+            id(vw0), vw0.data_ptr(), 0 if vw0.is_inference() else vw0._version,
+            ref_x.device, ref_x.dtype,
+        )
+        entry = qkv_cache.get(ca)
+        if entry is not None and entry[0] == sig:
+            return entry[1]
+        with weight_bias_ctx(qp, ref_x) as (qw, _), weight_bias_ctx(kp, ref_x) as (kw, _), weight_bias_ctx(vp, ref_x) as (vw, _):
+            if (qw is None or kw is None or vw is None
+                    or type(qw) is not torch.Tensor or type(kw) is not torch.Tensor or type(vw) is not torch.Tensor
+                    or not qw.is_cuda or not kw.is_cuda or not vw.is_cuda
+                    or qw.dtype != ref_x.dtype or kw.dtype != ref_x.dtype or vw.dtype != ref_x.dtype):
+                return None
+            w_qkv = torch.cat([qw, kw, vw], dim=0).contiguous()
+        qkv_cache[ca] = (sig, w_qkv)
+        return w_qkv
 
     def _can_cache_ca(ca) -> bool:
         return (
@@ -120,7 +164,7 @@ def apply_sdxl_optimizations(
         ref = kv_state["ref_ctx"]
         if (ref is not None and kv_state["ref_wsig"] == wsig
                 and ref.shape == context.shape and ref.dtype == context.dtype
-                and torch.equal(ref, context)):
+                and (context is ref or torch.equal(ref, context))):
             kv_state["valid"] = True
             return
         same_shape = (ref is not None and ref.shape == context.shape and ref.dtype == context.dtype)
@@ -139,10 +183,32 @@ def apply_sdxl_optimizations(
             kv_state["valid"] = True
 
     def _fast_cross_attn(ca, x, context, is_cross):
-        q = ca.to_q(x)
-        b = q.shape[0]
+        b, l = x.shape[0], x.shape[1]
         heads = ca.heads
         dim_head = ca.dim_head
+        comfy_attn = getattr(ca, "comfy_attention", None)
+        comfy_attn_fn = getattr(comfy_attn, "function", None) if comfy_attn is not None else None
+        use_ck = cfg["fast_ck_attn"] and raw_sdpa is not None and comfy_attn_fn is None and x.dtype == torch.float16 and dim_head == 64
+
+        if not is_cross and context is None:
+            w_qkv = _get_fused_qkv_weight(ca, x)
+            if w_qkv is not None:
+                qkv = F.linear(x, w_qkv)
+                q_c, k_c, v_c = hip_transpose_qkv_bl3hd_to_3x_bhld(qkv, b, l, heads, dim_head)
+                del qkv
+                if use_ck:
+                    try:
+                        out = raw_sdpa(q_c, k_c, v_c, attention_scale=dim_head**-0.5, attn_mask=None)
+                        out = hip_transpose_bhld_to_blhd_sdxl(out)
+                        return ca.to_out(out)
+                    except Exception as e:
+                        logging.warning("[ROCm-Opt][SDXL] fast_ck_attn fallback: %s", e)
+                        cfg["fast_ck_attn"] = False
+                extra = {"preferred_attention": comfy_attn} if comfy_attn is not None else {}
+                out = attn_mod.optimized_attention(q_c, k_c, v_c, heads, skip_reshape=True, attn_precision=getattr(ca, "attn_precision", None), **extra)
+                return ca.to_out(out)
+
+        q = ca.to_q(x)
         if is_cross and cfg["cache_cross_kv"] and kv_state["valid"] and ca in kv_state["cache"]:
             k, v = kv_state["cache"][ca]
         else:
@@ -151,9 +217,7 @@ def apply_sdxl_optimizations(
             v = ca.to_v(ctx).view(b, -1, heads, dim_head).transpose(1, 2)
 
         q = q.view(b, -1, heads, dim_head).transpose(1, 2)
-        comfy_attn = getattr(ca, "comfy_attention", None)
-        comfy_attn_fn = getattr(comfy_attn, "function", None) if comfy_attn is not None else None
-        if cfg["fast_ck_attn"] and raw_sdpa is not None and comfy_attn_fn is None and q.dtype == torch.float16 and dim_head == 64:
+        if use_ck:
             try:
                 q_c = hip_ensure_bhld_contiguous(q)
                 k_c = hip_ensure_bhld_contiguous(k)
@@ -332,6 +396,16 @@ def apply_sdxl_optimizations(
             static_y.copy_(y)
         g.replay()
         return static_out.clone()
+
+    def _clear_all_caches():
+        qkv_cache.clear()
+        kv_state["cache"].clear()
+        kv_state["ref_ctx"] = None
+        kv_state["ref_wsig"] = None
+        kv_state["valid"] = False
+        graph_state.clear()
+
+    register_unload_cleanup(unet, _clear_all_caches)
 
     unet._forward = _optimized_unet_fwd
     unet._rocm_sdxl_opt_applied = True

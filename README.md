@@ -2,7 +2,7 @@
 
 Native AMD ROCm / HIP runtime optimizer for ComfyUI, tuned for **AMD Strix Halo (`gfx1151` / Radeon 8060S)** and RDNA3 / RDNA3.5 / RDNA4 (wave32) GPUs.
 
-Compiles 18 vectorized FP16 & BF16 wave32 HIP kernels at startup via bundled `hiprtc` (from `rocm-sdk-core` — **no external `hipcc` or Triton required**), making it work out-of-the-box on **Windows ROCm** as well as Linux ROCm — including full compatibility with ComfyUI's **`comfy-aimdo` / DynamicVRAM (`ModelPatcherDynamic`)**.
+Compiles 19 vectorized FP16 & BF16 wave32 HIP kernels at startup via bundled `hiprtc` (from `rocm-sdk-core` — **no external `hipcc` or Triton required**), making it work out-of-the-box on **Windows ROCm** as well as Linux ROCm — including full compatibility with ComfyUI's **`comfy-aimdo` / DynamicVRAM (`ModelPatcherDynamic`)**.
 
 ---
 
@@ -25,13 +25,14 @@ Applies automatically to **SDXL/ILXL, Anima, Qwen-Image / Qwen-Image 2.1, Moss-I
 Optional model-family boosters layered on top of Layer 1 for cross-op fusions that require block-level knowledge without Triton/Inductor:
 
 - **Anima / Cosmos (`MiniTrainDIT`)**:
-  - Inter-block single-pass **Fused Gated-Residual + AdaLN** (SA→CA, CA→MLP, MLP→next SA, and final block MLP→`FinalLayer` AdaLN).
-  - **Fused Self-Attention QKV GEMM** (auto-invalidates on LoRA, weight patches, hooks, or model offload).
+  - Inter-block single-pass **Fused Gated-Residual + AdaLN** consuming packed `[BT, 3, D]` modulation tensors directly (eliminates 254 per-step `.contiguous()`/`clone` copies).
+  - **Fused Self-Attention QKV GEMM** (`aimdo` / DynamicVRAM compatible, auto-invalidates on LoRA, weight patches, hooks, or model offload, and releases cleanly on ComfyUI `unload_all_models`).
   - **Fused QKV Split + Q/K RMSNorm + 3D Split-Half RoPE + Contiguous `[B, H, L, 128]` Transpose** (includes separate Q/K/V fallback so LoRA & LLLite still keep full attention speedup).
   - **Static Cross-Attention K/V Cache** across denoising steps + **Fused QNorm + Transpose**.
   - Shared `SiLU(t_emb)` across all 85 AdaLN-LoRA modulations.
   - Full compatibility guards for LoRA, `ComfyUI-Anima-Ref-Adapter`, `ComfyUI-Anima-LLLite`, and `transformer_options` patches.
 - **SDXL / ILXL (`UNetModel`)**:
+  - **Fused Self-Attention QKV GEMM + 3-way QKV HIP Transpose** (`aimdo`-compatible, reduces 324 GEMMs + 324 transpose launches to 108 each, with automatic `unload_all_models` VRAM cleanup).
   - Inter-block **Fused Residual Add + LayerNorm** (FP16).
   - **Fused `(+timemb)` + GroupNorm + SiLU** for UNet ResBlocks (FP16).
   - **Static Cross-Attention K/V Cache** across denoising steps.
@@ -53,14 +54,16 @@ Standalone `1024×1024` BF16 VAE decode & `ModelPatcherDynamic` (`comfy-aimdo` D
 
 | Workload (`aimdo=True`, `1024×1024` unless noted) | Baseline | Optimized | Speedup | PSNR |
 | :--- | :---: | :---: | :---: | :---: |
-| **Anima Base** (`1024×1024`, CFG B=2) | `1550.4 ms/step` | **`1357.3 ms/step`** | **1.14x** *(-193 ms)* | `57.2 dB` |
-| **Anima Base** (`1024×1536`, CFG B=2) | `2486.7 ms/step` | **`2164.6 ms/step`** | **1.15x** *(-322 ms)* | `57.7 dB` |
-| **ILXL / SDXL** (`1024×1024`, CFG B=2) | `505.3 ms/step` | **`472.7 ms/step`** | **1.07x** *(-33 ms)* | `81.5 dB` |
-| **Qwen-Image 2.1 Turbo** (`int8_convrot`, B=1) | `2244.5 ms/step` | **`2169.1 ms/step`** | **1.03x** *(**1.45x** at `2048²`)* | **`inf dB`** |
-| **Qwen-Image 2.1 VAE** (`vae2_2.WanVAE`, `1024×1024`) | `1471.6 ms` | **`1155.9 ms`** | **1.27x** *(+ avoids >90s MIOpen stall)* | `57.2 dB` |
+| **Anima Base** (`1024×1024`, no-CFG B=1) | `773.5 ms/step` | **`693.3 ms/step`** | **1.12x** *(-80 ms)* | `57.1 dB` |
+| **Anima Base** (`1024×1024`, CFG B=2) | `1544.4 ms/step` | **`1353.1 ms/step`** | **1.14x** *(-191 ms)* | `57.2 dB` |
+| **Anima Base** (`1024×1536`, CFG B=2) | `2450.3 ms/step` | **`2149.7 ms/step`** | **1.14x** *(-301 ms)* | `57.7 dB` |
+| **ILXL / SDXL** (`1024×1024`, CFG B=2) | `496.0 ms/step` | **`465.0 ms/step`** | **1.07x** *(-31 ms)* | `81.5 dB` |
+| **ILXL / SDXL** (`1024×1536`, CFG B=2) | `775.9 ms/step` | **`726.1 ms/step`** | **1.07x** *(-50 ms)* | `75.8 dB` |
+| **Qwen-Image 2.1 Turbo** (`int8_convrot`, B=1) | `2238.2 ms/step` | **`2183.4 ms/step`** | **1.03x** *(**1.45x** at `2048²`)* | **`inf dB`** |
+| **Qwen-Image 2.1 VAE** (`vae2_2.WanVAE`, `1024×1024`) | `1462.8 ms` | **`1158.7 ms`** | **1.26x** *(+ avoids >100s MIOpen stall/corruption)* | `57.5 dB` |
 | **Wan 2.1 VAE** (Anima / Qwen-Image, `1024×1024`) | `590 ms` | **`380 ms`** | **1.55x** | `60.3 dB` |
 | **SDXL BF16 VAE** (`1024×1024`) | `770 ms` | **`680 ms`** | **1.13x** | `60.9 dB` |
-| **Moss-Image Turbo** (`int8_convrot`, B=1) | `1647.1 ms/step` | **`1642.1 ms/step`** | **1.00x** *(already `comfy_kitchen`-fused)* | **`inf dB`** |
+| **Moss-Image Turbo** (`int8_convrot`, B=1) | `1646.4 ms/step` | **`1632.4 ms/step`** | **1.01x** *(already `comfy_kitchen`-fused)* | **`inf dB`** |
 
 > **Note on Qwen-Image 2.1 & Moss-Image (`int8_convrot`)**: Both models natively call `comfy_kitchen` fused HIP kernels (`rms_rope`, `adaln`, `linear_input_act`), so at `1024×1024` (`ds=16`, 4096 tokens) their DiTs stay bit-exact (`PSNR = inf dB`), while Qwen-Image 2.1 still benefits substantially from the **1.27x** `vae2_2.WanVAE` accelerator (+ MIOpen strip-compile stall guard) and **1.45x** high-resolution attention transpose acceleration.
 
@@ -98,6 +101,7 @@ All optimizations activate automatically on ROCm RDNA3/3.5/4 GPUs — **no workf
 | `COMFYUI_ROCM_UNIVERSAL_VAE` | `1` | Universal VAE accelerator + `CausalConv3d(T=1)→Conv2d` + smart MIOpen guard |
 | `COMFYUI_ROCM_ARCH_SDXL` | `1` | SDXL / ILXL cross-op fusion booster |
 | `COMFYUI_ROCM_ARCH_ANIMA` | `1` | Anima / Cosmos cross-op fusion booster |
+| `COMFYUI_ROCM_SNAPREF_INT8` | `0` | Opt-in CK INT8 SDPA for SnapRef Moss reference attention (`-200 ms/step`, switches ref attn from BF16 to INT8) |
 | `COMFYUI_ROCM_HIP_GRAPH` | `0` | Opt-in automatic HIP Graph capture/replay (`1` to enable) |
 
 ### Optional Nodes (`ROCm/Optimization`)

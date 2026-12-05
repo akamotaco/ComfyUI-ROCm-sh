@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from .hip_runtime import (
     init_hip_kernels,
     weight_bias_ctx,
+    register_unload_cleanup,
     hip_adaln_bf16,
     hip_gated_res_adaln_bf16,
     hip_qkv_rms_rope_transpose_bf16,
@@ -35,18 +36,16 @@ from .hip_runtime import (
 )
 
 
-def _is_plain_linear(mod) -> bool:
+def _is_fusable_linear(mod) -> bool:
     return (
-        not getattr(mod, "comfy_cast_weights", False)
-        and not getattr(mod, "weight_function", [])
+        not getattr(mod, "weight_function", [])
         and not getattr(mod, "bias_function", [])
+        and getattr(mod, "weight_lowvram_function", None) is None
         and not getattr(mod, "_forward_hooks", {})
         and not getattr(mod, "_forward_pre_hooks", {})
         and "forward" not in mod.__dict__
-        and mod.weight is not None
-        and mod.weight.is_cuda
-        and mod.weight.dtype == torch.bfloat16
-        and mod.bias is None
+        and getattr(mod, "weight", None) is not None
+        and getattr(mod, "bias", None) is None
     )
 
 
@@ -150,25 +149,32 @@ def apply_anima_optimizations(
 
     qkv_alloc_gen = [0]
 
-    def _get_fused_qkv_weight(blk_idx: int, sa) -> torch.Tensor | None:
+    def _get_fused_qkv_weight(blk_idx: int, sa, ref_x: torch.Tensor) -> torch.Tensor | None:
         if not cfg["fuse_qkv"]:
             return None
         qp, kp, vp = sa.q_proj, sa.k_proj, sa.v_proj
-        if not (_is_plain_linear(qp) and _is_plain_linear(kp) and _is_plain_linear(vp)):
+        if not (_is_fusable_linear(qp) and _is_fusable_linear(kp) and _is_fusable_linear(vp)):
             if blk_idx in qkv_cache:
                 qkv_cache.pop(blk_idx, None)
                 qkv_alloc_gen[0] += 1
             return None
-        qw, kw, vw = qp.weight, kp.weight, vp.weight
+        qw0, kw0, vw0 = qp.weight, kp.weight, vp.weight
         sig = (
-            qw.data_ptr(), 0 if qw.is_inference() else qw._version,
-            kw.data_ptr(), 0 if kw.is_inference() else kw._version,
-            vw.data_ptr(), 0 if vw.is_inference() else vw._version,
+            id(qw0), qw0.data_ptr(), 0 if qw0.is_inference() else qw0._version,
+            id(kw0), kw0.data_ptr(), 0 if kw0.is_inference() else kw0._version,
+            id(vw0), vw0.data_ptr(), 0 if vw0.is_inference() else vw0._version,
+            ref_x.device, ref_x.dtype,
         )
         entry = qkv_cache.get(blk_idx)
         if entry is not None and entry[0] == sig:
             return entry[1]
-        w_qkv = torch.cat([qw, kw, vw], dim=0).contiguous()
+        with weight_bias_ctx(qp, ref_x) as (qw, _), weight_bias_ctx(kp, ref_x) as (kw, _), weight_bias_ctx(vp, ref_x) as (vw, _):
+            if (qw is None or kw is None or vw is None
+                    or type(qw) is not torch.Tensor or type(kw) is not torch.Tensor or type(vw) is not torch.Tensor
+                    or not qw.is_cuda or not kw.is_cuda or not vw.is_cuda
+                    or qw.dtype != torch.bfloat16 or kw.dtype != torch.bfloat16 or vw.dtype != torch.bfloat16):
+                return None
+            w_qkv = torch.cat([qw, kw, vw], dim=0).contiguous()
         qkv_cache[blk_idx] = (sig, w_qkv)
         qkv_alloc_gen[0] += 1
         return w_qkv
@@ -215,7 +221,7 @@ def apply_anima_optimizations(
         ref = kv_state["ref_ctx"]
         if (ref is not None and kv_state["ref_wsig"] == wsig
                 and ref.shape == context.shape and ref.dtype == context.dtype
-                and torch.equal(ref, context)):
+                and (context is ref or torch.equal(ref, context))):
             kv_state["valid"] = True
             return
         same_shape = (ref is not None and ref.shape == context.shape and ref.dtype == context.dtype)
@@ -280,13 +286,14 @@ def apply_anima_optimizations(
 
         def _get_mod3(mod_seq):
             m = _eval_adaln_mod(mod_seq, silu_t, adaln_lora, use_adaln_lora).reshape(BT, 3, D)
-            return m[:, 0, :].contiguous(), m[:, 1, :].contiguous(), m[:, 2, :].contiguous()
+            return m if m.is_contiguous() else m.contiguous()
 
-        # Pre-compute Block 0 SA modulation and first AdaLN
-        s_sa, sc_sa, g_sa = _get_mod3(blocks[0].adaln_modulation_self_attn)
+        # Pre-compute Block 0 SA modulation and first AdaLN (packed [BT, 3, D], zero .contiguous() copies!)
+        m_sa = _get_mod3(blocks[0].adaln_modulation_self_attn)
         if use_hip_adaln:
-            n_in = hip_adaln_bf16(x_flat, sc_sa, s_sa, BT, HW, 1e-6)
+            n_in = hip_adaln_bf16(x_flat, m_sa, BT, HW, mod_stride=3, eps=1e-6)
         else:
+            s_sa, sc_sa = m_sa[:, 0, :], m_sa[:, 1, :]
             n_in = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + sc_sa.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + s_sa.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
 
         for i in range(n_blocks):
@@ -296,7 +303,7 @@ def apply_anima_optimizations(
 
             # ---- 1. Self-Attention ----
             if use_hip_rope and _can_fast_rmsnorm(sa.q_norm) and _can_fast_rmsnorm(sa.k_norm):
-                w_qkv = _get_fused_qkv_weight(i, sa)
+                w_qkv = _get_fused_qkv_weight(i, sa, n_in)
                 if w_qkv is not None:
                     qkv = F.linear(n_in, w_qkv)
                     with weight_bias_ctx(sa.q_norm, qkv) as (qw, _), weight_bias_ctx(sa.k_norm, qkv) as (kw, _):
@@ -321,13 +328,13 @@ def apply_anima_optimizations(
                 sa_out = sa(n_in, None, rope_emb=rope_emb.unsqueeze(1).unsqueeze(0), transformer_options=transformer_options)
 
             # ---- Fused SA Gated Residual + CA AdaLN ----
-            s_ca, sc_ca, g_ca = _get_mod3(blk.adaln_modulation_cross_attn)
+            m_ca = _get_mod3(blk.adaln_modulation_cross_attn)
             if use_hip_adaln:
-                x_flat, n_ca = hip_gated_res_adaln_bf16(x_flat, sa_out, g_sa, sc_ca, s_ca, BT, HW, 1e-6, inplace_x=True)
+                x_flat, n_ca = hip_gated_res_adaln_bf16(x_flat, sa_out, m_sa, m_ca, BT, HW, next_stride=3, eps=1e-6, inplace_x=True)
             else:
-                g_sa_b = g_sa.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                g_sa_b = m_sa[:, 2, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                 x_flat = torch.addcmul(x_flat, g_sa_b, sa_out)
-                n_ca = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + sc_ca.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + s_ca.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                n_ca = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + m_ca[:, 1, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + m_ca[:, 0, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
             del sa_out
 
             # ---- 2. Cross-Attention ----
@@ -356,13 +363,13 @@ def apply_anima_optimizations(
             del n_ca
 
             # ---- Fused CA Gated Residual + MLP AdaLN ----
-            s_m, sc_m, g_m = _get_mod3(blk.adaln_modulation_mlp)
+            m_m = _get_mod3(blk.adaln_modulation_mlp)
             if use_hip_adaln:
-                x_flat, n_mlp = hip_gated_res_adaln_bf16(x_flat, ca_out, g_ca, sc_m, s_m, BT, HW, 1e-6, inplace_x=True)
+                x_flat, n_mlp = hip_gated_res_adaln_bf16(x_flat, ca_out, m_ca, m_m, BT, HW, next_stride=3, eps=1e-6, inplace_x=True)
             else:
-                g_ca_b = g_ca.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                g_ca_b = m_ca[:, 2, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                 x_flat = torch.addcmul(x_flat, g_ca_b, ca_out)
-                n_mlp = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + sc_m.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + s_m.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                n_mlp = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + m_m[:, 1, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + m_m[:, 0, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
             del ca_out
 
             # ---- 3. MLP (calls blk.mlp directly so LLLite / forward hooks work transparently!) ----
@@ -371,27 +378,27 @@ def apply_anima_optimizations(
 
             # ---- Inter-Block Fused MLP Gated Residual + Next Block SA AdaLN (or FinalLayer AdaLN!) ----
             if i + 1 < n_blocks:
-                s_sa, sc_sa, g_sa = _get_mod3(blocks[i + 1].adaln_modulation_self_attn)
+                m_sa = _get_mod3(blocks[i + 1].adaln_modulation_self_attn)
                 if use_hip_adaln:
-                    x_flat, n_in = hip_gated_res_adaln_bf16(x_flat, mlp_out, g_m, sc_sa, s_sa, BT, HW, 1e-6, inplace_x=True)
+                    x_flat, n_in = hip_gated_res_adaln_bf16(x_flat, mlp_out, m_m, m_sa, BT, HW, next_stride=3, eps=1e-6, inplace_x=True)
                 else:
-                    g_m_b = g_m.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                    g_m_b = m_m[:, 2, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                     x_flat = torch.addcmul(x_flat, g_m_b, mlp_out)
-                    n_in = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + sc_sa.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + s_sa.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                    n_in = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + m_sa[:, 1, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + m_sa[:, 0, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                 del mlp_out
             else:
                 # Fuse last block's MLP residual directly into FinalLayer's AdaLN!
                 fl = dm.final_layer
                 fl_lora = adaln_lora[:, :, :2 * D] if use_adaln_lora else None
-                fl_mod = _eval_adaln_mod(fl.adaln_modulation, silu_t, fl_lora, use_adaln_lora).reshape(BT, 2, D)
-                s_fl = fl_mod[:, 0, :].contiguous()
-                sc_fl = fl_mod[:, 1, :].contiguous()
+                m_fl = _eval_adaln_mod(fl.adaln_modulation, silu_t, fl_lora, use_adaln_lora).reshape(BT, 2, D)
+                if not m_fl.is_contiguous():
+                    m_fl = m_fl.contiguous()
                 if use_hip_adaln:
-                    x_flat, n_fl = hip_gated_res_adaln_bf16(x_flat, mlp_out, g_m, sc_fl, s_fl, BT, HW, 1e-6, inplace_x=True)
+                    x_flat, n_fl = hip_gated_res_adaln_bf16(x_flat, mlp_out, m_m, m_fl, BT, HW, next_stride=2, eps=1e-6, inplace_x=True)
                 else:
-                    g_m_b = g_m.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                    g_m_b = m_m[:, 2, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                     x_flat = torch.addcmul(x_flat, g_m_b, mlp_out)
-                    n_fl = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + sc_fl.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + s_fl.view(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
+                    n_fl = F.layer_norm(x_flat, (D,), eps=1e-6) * (1.0 + m_fl[:, 1, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)) + m_fl[:, 0, :].reshape(B, T, 1, D).expand(B, T, HW, D).reshape(B, L, D)
                 del mlp_out
                 x_out_flat = fl.linear(n_fl)
                 del n_fl
@@ -485,16 +492,22 @@ def apply_anima_optimizations(
         g.replay()
         return static_out.clone()
 
+    def _clear_all_caches():
+        qkv_cache.clear()
+        kv_state["cache"].clear()
+        kv_state["ref_ctx"] = None
+        kv_state["ref_wsig"] = None
+        kv_state["valid"] = False
+        kv_state["alloc_gen"] += 1
+        graph_state.clear()
+
+    register_unload_cleanup(dm, _clear_all_caches)
+
     orig_apply = dm._apply
     def _cleanup_apply(fn, recurse=True):
         res = orig_apply(fn, recurse=recurse)
         if dm.blocks and not dm.blocks[0].self_attn.q_proj.weight.is_cuda:
-            qkv_cache.clear()
-            kv_state["cache"].clear()
-            kv_state["ref_ctx"] = None
-            kv_state["valid"] = False
-            kv_state["alloc_gen"] += 1
-            graph_state.clear()
+            _clear_all_caches()
         return res
     dm._apply = _cleanup_apply
 

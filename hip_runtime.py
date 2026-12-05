@@ -12,6 +12,7 @@ import time
 import ctypes
 import logging
 import contextlib
+import weakref
 import torch
 import torch.nn.functional as F
 
@@ -91,6 +92,33 @@ extern "C" __global__ void transpose_bhld_to_blhd_16(
     size_t in_off  = (((size_t)b * H + h) * L + l) * vec_D + d_vec;
     size_t out_off = (((size_t)b * L + l) * H + h) * vec_D + d_vec;
     reinterpret_cast<u16x8*>(out)[out_off] = reinterpret_cast<const u16x8*>(inp)[in_off];
+}
+
+// Fused 3-way QKV split + BLHD -> BHLD transpose (1 launch instead of 3 for SDXL Self-Attention)
+extern "C" __global__ void transpose_qkv_bl3hd_to_3x_bhld_16(
+    const u16* __restrict__ qkv, // [B, L, 3, H, D]
+    u16* __restrict__ q_out,     // [B, H, L, D]
+    u16* __restrict__ k_out,     // [B, H, L, D]
+    u16* __restrict__ v_out,     // [B, H, L, D]
+    int B, int L, int H, int D)
+{
+    int vec_D = D >> 3;
+    int total_vec = B * L * H * vec_D;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_vec) return;
+    int d_vec = idx % vec_D;
+    int rem = idx / vec_D;
+    int h = rem % H;
+    rem /= H;
+    int l = rem % L;
+    int b = rem / L;
+    size_t hd_vec = (size_t)H * vec_D;
+    size_t in_base = ((size_t)b * L + l) * (3 * hd_vec) + (size_t)h * vec_D + d_vec;
+    size_t out_off = (((size_t)b * H + h) * L + l) * vec_D + d_vec;
+    const u16x8* src = reinterpret_cast<const u16x8*>(qkv);
+    reinterpret_cast<u16x8*>(q_out)[out_off] = src[in_base];
+    reinterpret_cast<u16x8*>(k_out)[out_off] = src[in_base + hd_vec];
+    reinterpret_cast<u16x8*>(v_out)[out_off] = src[in_base + 2 * hd_vec];
 }
 
 // ============================================================================
@@ -752,13 +780,13 @@ extern "C" __global__ void fused_add_layernorm_fp16(
 }
 
 // Single-pass BF16 AdaLN: norm(x, eps) * (1 + scale) + shift
-// Supports arbitrary BT = B*T groups each of HW tokens, D <= 4096 divisible by 8
+// Supports arbitrary BT = B*T groups each of HW tokens, D <= 4096 divisible by 8.
+// Consumes packed mod [BT, mod_stride, D] directly (slot 0 = shift, slot 1 = scale) to avoid .contiguous() copies.
 extern "C" __global__ void fused_adaln_bf16(
     const u16* __restrict__ x,       // [BT, HW, D]
-    const u16* __restrict__ scale,   // [BT, D]
-    const u16* __restrict__ shift,   // [BT, D]
+    const u16* __restrict__ mod,     // [BT, mod_stride, D]
     u16* __restrict__ out,           // [BT, HW, D]
-    int BT, int HW, int D, float eps)
+    int BT, int HW, int D, int mod_stride, float eps)
 {
     int row = blockIdx.x;
     int bt = row / HW;
@@ -802,9 +830,9 @@ extern "C" __global__ void fused_adaln_bf16(
     float inv_std = smem_sq[0];
 
     if (tid < vec_D) {
-        size_t boff = (size_t)bt * vec_D + tid;
-        u16x8 scv = reinterpret_cast<const u16x8*>(scale)[boff];
-        u16x8 shv = reinterpret_cast<const u16x8*>(shift)[boff];
+        size_t mbase = (size_t)bt * mod_stride * vec_D + tid;
+        u16x8 shv = reinterpret_cast<const u16x8*>(mod)[mbase];
+        u16x8 scv = reinterpret_cast<const u16x8*>(mod)[mbase + vec_D];
         u16x8 ov;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -815,18 +843,19 @@ extern "C" __global__ void fused_adaln_bf16(
     }
 }
 
-// Single-pass BF16 Fused Gated Residual + AdaLN:
+// Single-pass BF16 Fused Gated Residual + AdaLN (packed mod tensors):
+//   prev_mod [BT, 3, D]: slot 2 = gate
+//   next_mod [BT, next_stride, D]: slot 0 = shift, slot 1 = scale
 //   x_out = bf16(x + gate * res)
 //   norm_out = norm(x_out, eps) * (1 + scale) + shift
 extern "C" __global__ void fused_gated_res_adaln_bf16(
     const u16* __restrict__ x,
     const u16* __restrict__ res,
-    const u16* __restrict__ gate,
-    const u16* __restrict__ scale,
-    const u16* __restrict__ shift,
+    const u16* __restrict__ prev_mod,
+    const u16* __restrict__ next_mod,
     u16* __restrict__ x_out,
     u16* __restrict__ norm_out,
-    int BT, int HW, int D, float eps)
+    int BT, int HW, int D, int next_stride, float eps)
 {
     int row = blockIdx.x;
     int bt = row / HW;
@@ -838,10 +867,10 @@ extern "C" __global__ void fused_gated_res_adaln_bf16(
     float local_sq = 0.0f;
     if (tid < vec_D) {
         size_t off = (size_t)row * vec_D + tid;
-        size_t boff = (size_t)bt * vec_D + tid;
+        size_t goff = ((size_t)bt * 3 + 2) * vec_D + tid;
         u16x8 xv = reinterpret_cast<const u16x8*>(x)[off];
         u16x8 rv = reinterpret_cast<const u16x8*>(res)[off];
-        u16x8 gv = reinterpret_cast<const u16x8*>(gate)[boff];
+        u16x8 gv = reinterpret_cast<const u16x8*>(prev_mod)[goff];
         u16x8 sumv;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -878,9 +907,9 @@ extern "C" __global__ void fused_gated_res_adaln_bf16(
     float inv_std = smem_sq[0];
 
     if (tid < vec_D) {
-        size_t boff = (size_t)bt * vec_D + tid;
-        u16x8 scv = reinterpret_cast<const u16x8*>(scale)[boff];
-        u16x8 shv = reinterpret_cast<const u16x8*>(shift)[boff];
+        size_t mbase = (size_t)bt * next_stride * vec_D + tid;
+        u16x8 shv = reinterpret_cast<const u16x8*>(next_mod)[mbase];
+        u16x8 scv = reinterpret_cast<const u16x8*>(next_mod)[mbase + vec_D];
         u16x8 ov;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -1062,6 +1091,7 @@ extern "C" __global__ void fused_qnorm_transpose_bf16(
 _KERNEL_NAMES = [
     "transpose_blhd_to_bhld_16",
     "transpose_bhld_to_blhd_16",
+    "transpose_qkv_bl3hd_to_3x_bhld_16",
     "fast_layernorm_fp16",
     "fast_layernorm_bf16",
     "fast_rmsnorm_small_bf16",
@@ -1239,6 +1269,36 @@ def hip_transpose_bhld_to_blhd_sdxl(t: torch.Tensor) -> torch.Tensor:
         ])
         return out
     return t.transpose(1, 2).reshape(B, L, H * D)
+
+
+def hip_transpose_qkv_bl3hd_to_3x_bhld(
+    qkv: torch.Tensor,
+    B: int,
+    L: int,
+    H: int,
+    D: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if (_HIP_MOD is not None and qkv.is_cuda and qkv.is_contiguous()
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+            and (D & 7) == 0 and (qkv.data_ptr() & 15) == 0):
+        q_out = torch.empty((B, H, L, D), dtype=qkv.dtype, device=qkv.device)
+        k_out = torch.empty((B, H, L, D), dtype=qkv.dtype, device=qkv.device)
+        v_out = torch.empty((B, H, L, D), dtype=qkv.dtype, device=qkv.device)
+        total_vec = B * L * H * (D >> 3)
+        launch("transpose_qkv_bl3hd_to_3x_bhld_16", (total_vec + 255) // 256, 256, [
+            ctypes.c_void_p(qkv.data_ptr()),
+            ctypes.c_void_p(q_out.data_ptr()),
+            ctypes.c_void_p(k_out.data_ptr()),
+            ctypes.c_void_p(v_out.data_ptr()),
+            ctypes.c_int(B), ctypes.c_int(L), ctypes.c_int(H), ctypes.c_int(D),
+        ])
+        return q_out, k_out, v_out
+    q, k, v = qkv.chunk(3, dim=-1)
+    return (
+        q.reshape(B, L, H, D).transpose(1, 2).contiguous(),
+        k.reshape(B, L, H, D).transpose(1, 2).contiguous(),
+        v.reshape(B, L, H, D).transpose(1, 2).contiguous(),
+    )
 
 
 def hip_geglu(x_proj: torch.Tensor) -> torch.Tensor:
@@ -1488,16 +1548,15 @@ def hip_wan_vae_rmsnorm_silu(x: torch.Tensor, gamma: torch.Tensor, bias: torch.T
     return out
 
 
-def hip_adaln_bf16(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, BT: int, HW: int, eps: float = 1e-6) -> torch.Tensor:
+def hip_adaln_bf16(x: torch.Tensor, mod: torch.Tensor, BT: int, HW: int, mod_stride: int = 3, eps: float = 1e-6) -> torch.Tensor:
     D = x.shape[-1]
     out = torch.empty_like(x)
     blk = ((D >> 3) + 31) // 32 * 32
     launch("fused_adaln_bf16", BT * HW, blk, [
         ctypes.c_void_p(x.data_ptr()),
-        ctypes.c_void_p(scale.data_ptr()),
-        ctypes.c_void_p(shift.data_ptr()),
+        ctypes.c_void_p(mod.data_ptr()),
         ctypes.c_void_p(out.data_ptr()),
-        ctypes.c_int(BT), ctypes.c_int(HW), ctypes.c_int(D), ctypes.c_float(eps),
+        ctypes.c_int(BT), ctypes.c_int(HW), ctypes.c_int(D), ctypes.c_int(mod_stride), ctypes.c_float(eps),
     ])
     return out
 
@@ -1505,11 +1564,11 @@ def hip_adaln_bf16(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, BT
 def hip_gated_res_adaln_bf16(
     x: torch.Tensor,
     res: torch.Tensor,
-    gate: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
+    prev_mod: torch.Tensor,
+    next_mod: torch.Tensor,
     BT: int,
     HW: int,
+    next_stride: int = 3,
     eps: float = 1e-6,
     inplace_x: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1520,12 +1579,11 @@ def hip_gated_res_adaln_bf16(
     launch("fused_gated_res_adaln_bf16", BT * HW, blk, [
         ctypes.c_void_p(x.data_ptr()),
         ctypes.c_void_p(res.data_ptr()),
-        ctypes.c_void_p(gate.data_ptr()),
-        ctypes.c_void_p(scale.data_ptr()),
-        ctypes.c_void_p(shift.data_ptr()),
+        ctypes.c_void_p(prev_mod.data_ptr()),
+        ctypes.c_void_p(next_mod.data_ptr()),
         ctypes.c_void_p(x_out.data_ptr()),
         ctypes.c_void_p(n_out.data_ptr()),
-        ctypes.c_int(BT), ctypes.c_int(HW), ctypes.c_int(D), ctypes.c_float(eps),
+        ctypes.c_int(BT), ctypes.c_int(HW), ctypes.c_int(D), ctypes.c_int(next_stride), ctypes.c_float(eps),
     ])
     return x_out, n_out
 
@@ -1609,3 +1667,50 @@ def hip_qnorm_transpose_bf16(
         ctypes.c_int(B), ctypes.c_int(L), ctypes.c_int(H), ctypes.c_float(eps),
     ])
     return q_out
+
+
+# ============================================================================
+# Shared aimdo / ComfyUI Unload Cleanup Hook
+# ============================================================================
+
+_UNLOAD_CALLBACKS: list = []
+_UNLOAD_HOOKED = False
+
+
+def register_unload_cleanup(owner, clear_fn) -> None:
+    """Clears model-scoped GPU caches when ComfyUI unloads models (including aimdo /free)."""
+    global _UNLOAD_HOOKED
+    ref = weakref.ref(owner)
+    _UNLOAD_CALLBACKS.append((ref, clear_fn))
+
+    if _UNLOAD_HOOKED:
+        return
+    try:
+        import comfy.model_management as mm
+    except Exception:
+        return
+
+    def _run_cleanups():
+        alive = []
+        for r, fn in _UNLOAD_CALLBACKS:
+            if r() is not None:
+                try:
+                    fn()
+                except Exception:
+                    pass
+                alive.append((r, fn))
+        _UNLOAD_CALLBACKS[:] = alive
+
+    for name in ("unload_all_models", "soft_empty_cache"):
+        orig = getattr(mm, name, None)
+        if orig is None or getattr(orig, "_rocm_opt_unload_hooked", False):
+            continue
+        def _make_wrap(_orig, _name):
+            def _wrapped(*args, **kwargs):
+                if _name == "unload_all_models" or kwargs.get("force") or (args and args[0]):
+                    _run_cleanups()
+                return _orig(*args, **kwargs)
+            _wrapped._rocm_opt_unload_hooked = True
+            return _wrapped
+        setattr(mm, name, _make_wrap(orig, name))
+    _UNLOAD_HOOKED = True

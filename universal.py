@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
+import sys
 import torch
 import torch.nn.functional as F
 
@@ -137,6 +139,54 @@ def install_universal_ck_attention() -> bool:
                     )
                 _fast_ck_containers._rocm_opt_wrapped = True
                 ck_attn_fn.container_function = _fast_ck_containers
+
+        # 3. Optional SnapRef Moss accelerator (when snapref_moss is installed & --use-ck-attention is on):
+        #    Replaces AOTriton F.scaled_dot_product_attention in read_additive with Comfy Kitchen INT8 SDPA
+        #    + fast HIP BLHD->BHLD transpose (1.68x-2.03x faster, PSNR >60 dB, zero edits to snapref_moss).
+        def _try_patch_snapref_moss() -> bool:
+            srm_attn = sys.modules.get("snapref_moss.core.attn")
+            if srm_attn is None:
+                for mname, mod in list(sys.modules.items()):
+                    if mname.endswith(".core.attn") and getattr(mod, "read_additive", None) is not None and getattr(mod, "rotate_pairs", None) is not None:
+                        srm_attn = mod
+                        break
+            if srm_attn is None:
+                return False
+            orig_read = getattr(srm_attn, "read_additive", None)
+            if orig_read is None or getattr(orig_read, "_rocm_opt_wrapped", False):
+                return True
+            raw_sdpa = getattr(ck_hip.sage_int8_sdpa, "_rocm_opt_orig", ck_hip.sage_int8_sdpa)
+            def _fast_read_additive(q_t, k_r, v_r, lam, bias=None):
+                if (bias is None and q_t.is_cuda and q_t.dtype in (torch.bfloat16, torch.float16)
+                        and k_r.dtype == q_t.dtype and v_r.dtype == q_t.dtype
+                        and q_t.shape[-1] in (64, 128) and q_t.shape[1] == k_r.shape[1] == v_r.shape[1]):
+                    q_c = hip_ensure_bhld_contiguous(q_t)
+                    k_c = hip_ensure_bhld_contiguous(k_r)
+                    v_c = hip_ensure_bhld_contiguous(v_r)
+                    r = raw_sdpa(q_c, k_c, v_c, attention_scale=float(q_t.shape[-1] ** -0.5), attn_mask=None)
+                    return r * lam.reshape(1, -1, 1, 1).to(r.dtype)
+                return orig_read(q_t, k_r, v_r, lam, bias=bias)
+            _fast_read_additive._rocm_opt_wrapped = True
+            srm_attn.read_additive = _fast_read_additive
+            logging.info("[ROCm-Opt] Accelerated %s.read_additive with CK INT8 SDPA", srm_attn.__name__)
+            return True
+
+        import comfy.model_management as mm
+        if (os.environ.get("COMFYUI_ROCM_SNAPREF_INT8", "0") == "1"
+                and mm.comfy_kitchen_attention_enabled()
+                and not _try_patch_snapref_moss()):
+            try:
+                import comfy.ldm.moss_image.model as moss_mod
+                orig_moss_fwd = moss_mod.MOSSImage.forward
+                if not getattr(orig_moss_fwd, "_rocm_opt_srm_hooked", False):
+                    def _moss_fwd_srm_hook(self, *args, **kwargs):
+                        if _try_patch_snapref_moss():
+                            moss_mod.MOSSImage.forward = orig_moss_fwd
+                        return orig_moss_fwd(self, *args, **kwargs)
+                    _moss_fwd_srm_hook._rocm_opt_srm_hooked = True
+                    moss_mod.MOSSImage.forward = _moss_fwd_srm_hook
+            except Exception:
+                pass
 
         _INSTALLED_ATTN = True
         logging.info("[ROCm-Opt] Installed universal Comfy Kitchen INT8 attention accelerator")
