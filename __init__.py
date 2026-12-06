@@ -26,6 +26,9 @@ Environment variables (all default 1 except HIP_GRAPH=0):
   COMFYUI_ROCM_ARCH_ANIMA=0       Disable Anima/Cosmos architecture booster
   COMFYUI_ROCM_SNAPREF_INT8=1     Opt-in CK INT8 SDPA for SnapRef Moss reference attention (default 0)
   COMFYUI_ROCM_HIP_GRAPH=1        Enable automatic HIP Graph capture (opt-in; default 0)
+  COMFYUI_WIN_VRAM_FIX=0          Disable Windows ROCm true dedicated VRAM reporting (default 1 on win32)
+  COMFYUI_WIN_VRAM_MARGIN_GIB=2.0 Dedicated VRAM safety margin in GiB (default 2.0)
+  COMFYUI_AUTO_UNLOAD_ON_SWITCH=1 Opt-in auto unload + cache reset on base model switch (default 0)
 """
 from __future__ import annotations
 
@@ -40,6 +43,7 @@ from .universal import (
 )
 from .arch_sdxl import apply_sdxl_optimizations
 from .arch_anima import apply_anima_optimizations
+from .win_vram_fix import install_win_vram_fix, install_auto_unload_on_switch
 
 _HOOKS_INSTALLED = False
 
@@ -62,6 +66,16 @@ def _install_rocm_hooks():
     enable_hip_graph = os.environ.get("COMFYUI_ROCM_HIP_GRAPH", "0") == "1"
 
     # ---- Layer 1: Universal Model-Agnostic Hooks ----
+    try:
+        install_win_vram_fix()
+    except Exception as e:
+        logging.warning("[ROCm-Opt][VRAM] Windows VRAM fix failed: %s", e)
+
+    try:
+        install_auto_unload_on_switch()
+    except Exception as e:
+        logging.warning("[ROCm-Opt][VRAM] Auto-unload hook failed: %s", e)
+
     if _env_enabled("COMFYUI_ROCM_UNIVERSAL_ATTN", "1"):
         install_universal_ck_attention()
 

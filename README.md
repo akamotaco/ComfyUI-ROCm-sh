@@ -20,6 +20,9 @@ Applies automatically to **SDXL/ILXL, Anima, Qwen-Image / Qwen-Image 2.1, Moss-I
    - **`CausalConv3d(T=1)` → 2D `F.conv2d` fast path**: automatically accelerates image decoding on 3D VAEs (Anima, Qwen-Image / 2.1, Wan 2.1/2.2, Hunyuan, LTX) by **1.27–1.58x**.
    - **Smart per-op MIOpen guard**: keeps MIOpen fast on safe 2D convolutions (`im2col < 3.2 GB`), automatically disables MIOpen only for oversized BF16 2D layers (preventing >4 GB `GemmFwdRest` GPU hangs on `1024×1536` BF16 SDXL VAE), `T > 1` BF16 3D convolutions, and `vae2_2.WanVAE` (`strip_apply` in Qwen-Image 2.1 / Wan 2.2 VAE, preventing >90s cold strip-compile stalls on `gfx1151`).
    - **Fused VAE Norm + SiLU**: fused `GroupNorm + SiLU` for 2D `ResnetBlock` VAEs (SDXL/SD3/Flux) and fused channel-first `RMS_norm + SiLU` for Wan 2.1 (`vae.ResidualBlock`) & Wan 2.2 / Qwen-Image 2.1 (`vae2_2.ResidualBlock`) VAEs (**2.8–2.9x** faster norm+act).
+4. **Windows ROCm Dedicated VRAM Guard & Opt-In Auto-Unload on Model Switch (`win_vram_fix.py`)**
+   - **True Dedicated VRAM Reporting** (`COMFYUI_WIN_VRAM_FIX=1`): fixes Windows WDDM `hipMemGetInfo` misreporting shared memory and ignoring VRAM used by sibling apps (e.g. `gufo` / `llama-server`) via `dxgi.dll` + `pdh.dll` (~0.09 ms/call).
+   - **Auto-Unload on Base Model Switch** (`COMFYUI_AUTO_UNLOAD_ON_SWITCH=1`, opt-in): tracks active checkpoints/UNets/CLIPs/VAEs (ignoring LoRAs, seeds, prompts, and disconnected loaders) and automatically runs `unload_all_models()` + cache reset only when the base model changes, preventing RAM/VRAM pile-ups across workflow switches with zero reload penalty on repeated runs.
 
 ### Layer 2 — Architecture Boosters (Cross-Op Fusions)
 Optional model-family boosters layered on top of Layer 1 for cross-op fusions that require block-level knowledge without Triton/Inductor:
@@ -103,6 +106,9 @@ All optimizations activate automatically on ROCm RDNA3/3.5/4 GPUs — **no workf
 | `COMFYUI_ROCM_ARCH_ANIMA` | `1` | Anima / Cosmos cross-op fusion booster |
 | `COMFYUI_ROCM_SNAPREF_INT8` | `0` | Opt-in CK INT8 SDPA for SnapRef Moss reference attention (`-200 ms/step`, switches ref attn from BF16 to INT8) |
 | `COMFYUI_ROCM_HIP_GRAPH` | `0` | Opt-in automatic HIP Graph capture/replay (`1` to enable) |
+| `COMFYUI_WIN_VRAM_FIX` | `1` | Windows ROCm true dedicated `vram_free`/`vram_total` reporting via DXGI + PDH (`0` to disable) |
+| `COMFYUI_WIN_VRAM_MARGIN_GIB` | `2.0` | Safety headroom (GiB) kept free inside Windows dedicated VRAM carve-out |
+| `COMFYUI_AUTO_UNLOAD_ON_SWITCH` | `0` | Opt-in automatic model unload + node cache reset when switching base models (`1` to enable) |
 
 ### Optional Nodes (`ROCm/Optimization`)
 - **`ROCm/HIP Universal Optimizer`** (`ROCmOptimizer`): Auto-detects SDXL/Anima and lets you toggle `fuse_norms`, `fuse_qkv`, `cache_cross_kv`, `fast_ck_attn`, and `hip_graph` per workflow.
